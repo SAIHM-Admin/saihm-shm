@@ -8,6 +8,7 @@ export interface VectorStore {
   readonly size: number;
   query(qv: Float32Array, limit: number): DenseHit[];
   remove(id: number): boolean;
+  add?(id: number, vec: Float32Array): void;
 }
 
 export class FlatStore implements VectorStore {
@@ -56,5 +57,11 @@ export class FlatStore implements VectorStore {
     vec.fill(0);
     this.vecs.delete(id);
     return true;
+  }
+
+  add(id: number, vec: Float32Array): void {
+    if (vec.length !== this.dim) throw new Error(`FlatStore: vector for id ${id} has dim ${vec.length}, store dim ${this.dim} (fail-closed)`);
+    if (this.vecs.has(id)) throw new Error(`FlatStore: id ${id} is already stored`);
+    this.vecs.set(id, vec);
   }
 }

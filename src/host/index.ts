@@ -5,9 +5,12 @@ export {
   DEFAULT_HOST_OVERFETCH,
   DEFAULT_HOST_WINDOWS,
   type HostHookAdapterOptions,
+  type HostHookArrival,
   type HostChannel,
   type HostTurnOutcome,
   type HostTurnRecord,
+  type HostIgnoredInput,
+  type HostFlushRecord,
   type HostRankedMemory,
 } from "./adapter.js";
 export { parseHostEvent, forwardableEvent, HOST_EVENT_FIELDS, type HostEvent, type HostEventName, type PromptEvent, type ActionEvent } from "./event.js";

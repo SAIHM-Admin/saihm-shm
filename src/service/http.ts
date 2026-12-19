@@ -2,14 +2,322 @@ import { lstatSync, statSync, unlinkSync, chmodSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { connect } from "node:net";
 import { dirname, isAbsolute } from "node:path";
-import { ServiceError, type ServiceHandlers } from "./handlers.js";
+import { ServiceError, parseRecallTextFlag, type ServiceHandlers } from "./handlers.js";
 import type { ScopeSpec } from "../retrieval/scope.js";
 import { serializeHostReply, type HostHookReply } from "../host/reply.js";
 import { socketPathProblem } from "../host/socket_path.js";
+import { DEFAULT_HOOK_TIMEOUT_MS, HOOK_MONO_CLOCK_HEADER, HOOK_SENT_AT_HEADER, HOOK_SENT_MONO_HEADER, HOOK_TIMEOUT_HEADER, MAX_HOOK_TIMEOUT_MS, monoClockId } from "../host/client.js";
+import { DEFAULT_HOST_DEADLINE_MS, hostDeadlineMs, type HostHookArrival } from "../host/adapter.js";
 import { buildInjectionContext } from "../answer/context.js";
 
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+const SENT_MAX_AGE_MS = 60_000;
+
+const WALL_WHOLE_MS = 1;
+
+const wallOffsets: { at: number; wall: number; endBy: number }[] = [];
+
+export const MAX_WALL_OFFSETS = 4096;
+
+export function wallOffsetsHeld(): number {
+  return wallOffsets.length;
+}
+
+function mergeWallOffsets(now: number): void {
+  let retired = 0;
+  while (retired < wallOffsets.length && wallOffsets[retired]!.endBy < now - SENT_MAX_AGE_MS) retired += 1;
+  const end = retired >= 2 ? retired - 1 : wallOffsets.length - 2;
+  let best = 0;
+  let bestGap = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < end; i++) {
+    const a = wallOffsets[i]!;
+    const b = wallOffsets[i + 1]!;
+    const gap = a.wall - b.wall - (a.at - b.at);
+    if (gap < bestGap) {
+      bestGap = gap;
+      best = i;
+    }
+  }
+  wallOffsets[best]!.endBy = wallOffsets[best + 1]!.endBy;
+  wallOffsets.splice(best + 1, 1);
+}
+
+const WALL_READ_GAP_MS = 0.1;
+
+function noteHeartbeatOffset(): number {
+  const at = performance.now();
+  const wall = Date.now();
+  if (performance.now() - at <= WALL_READ_GAP_MS) noteWallOffset(at, wall);
+  return at;
+}
+
+function noteWallOffset(at: number, wall: number): void {
+  if (!Number.isFinite(at) || !Number.isFinite(wall)) return;
+  while (wallOffsets.length > 0) {
+    const tail = wallOffsets[wallOffsets.length - 1]!;
+    if (tail.wall - wall > tail.at - at) {
+      if (tail.endBy === Number.POSITIVE_INFINITY) tail.endBy = at;
+      break;
+    }
+    wallOffsets.pop();
+  }
+  wallOffsets.push({ at, wall, endBy: Number.POSITIVE_INFINITY });
+  if (wallOffsets.length > MAX_WALL_OFFSETS) mergeWallOffsets(at);
+}
+
+function earliestWallMapping(sent: number): number {
+  for (const r of wallOffsets) {
+    const mapped = r.at - (r.wall - sent);
+    if (mapped <= r.endBy + WALL_WHOLE_MS + WALL_READ_GAP_MS) return mapped;
+  }
+  return Number.POSITIVE_INFINITY;
+}
+
+function sentAtOf(sentHeader: string | string[] | undefined): number | undefined {
+  const sent = typeof sentHeader === "string" && /^\d{1,16}$/.test(sentHeader.trim()) ? Number(sentHeader.trim()) : Number.NaN;
+  const perf = performance.now();
+  const wall = Date.now();
+  if (!Number.isFinite(sent) || sent > wall || wall - sent > SENT_MAX_AGE_MS) return undefined;
+  return Math.min(perf - (wall - sent), earliestWallMapping(sent)) - WALL_WHOLE_MS;
+}
+
+let ownMonoClock: string | undefined;
+
+function ownMonoClockId(): string | undefined {
+  if (ownMonoClock === undefined) ownMonoClock = monoClockId();
+  return ownMonoClock;
+}
+
+function sentMonoOf(monoHeader: string | string[] | undefined, clockHeader: string | string[] | undefined): number | undefined {
+  if (typeof monoHeader !== "string" || !/^\d{1,20}$/.test(monoHeader.trim())) return undefined;
+  const own = ownMonoClockId();
+  if (own === undefined || typeof clockHeader !== "string" || clockHeader.trim() !== own) return undefined;
+  const perf = performance.now();
+  const now = process.hrtime.bigint();
+  const sent = BigInt(monoHeader.trim());
+  if (sent > now) return undefined;
+  return perf - Number(now - sent) / 1e6;
+}
+
+function sentOf(sentHeader: string | string[] | undefined, monoHeader: string | string[] | undefined, clockHeader: string | string[] | undefined): number | undefined {
+  const wall = sentAtOf(sentHeader);
+  const mono = sentMonoOf(monoHeader, clockHeader);
+  if (wall === undefined) return mono;
+  return mono === undefined ? wall : Math.min(wall, mono);
+}
+
+export function hookArrival(sentHeader: string | string[] | undefined, arrivedAt: number, monoHeader?: string | string[] | undefined, clockHeader?: string | string[] | undefined): number {
+  const sent = sentOf(sentHeader, monoHeader, clockHeader);
+  return sent === undefined ? arrivedAt : Math.min(arrivedAt, sent);
+}
+
+export const HOOK_REPLY_MARGIN_MS = DEFAULT_HOOK_TIMEOUT_MS - DEFAULT_HOST_DEADLINE_MS;
+
+export const HOOK_REPLY_MARGIN_FLOOR_MS = 1;
+
+export function hookReplyMargin(timeoutMs: number): number {
+  return Math.max(HOOK_REPLY_MARGIN_FLOOR_MS, Math.min(HOOK_REPLY_MARGIN_MS, (timeoutMs * HOOK_REPLY_MARGIN_MS) / DEFAULT_HOOK_TIMEOUT_MS));
+}
+
+export function hookTimeoutOf(header: string | string[] | undefined): number | undefined {
+  if (typeof header !== "string" || !/^\d{1,6}$/.test(header.trim())) return undefined;
+  const ms = Number(header.trim());
+  return ms >= 1 && ms <= MAX_HOOK_TIMEOUT_MS ? ms : undefined;
+}
+
+export function hookArrivalOf(headers: Readonly<Record<string, string | string[] | undefined>>, routeAt: number, freeAt?: number, lastFreeAt?: number): HostHookArrival {
+  const wall = sentAtOf(headers[HOOK_SENT_AT_HEADER]);
+  const mono = sentMonoOf(headers[HOOK_SENT_MONO_HEADER], headers[HOOK_MONO_CLOCK_HEADER]);
+  const finite = (t: number | undefined): t is number => typeof t === "number" && Number.isFinite(t);
+  const free = finite(freeAt) ? freeAt : Number.POSITIVE_INFINITY;
+  const arrivedAt = mono !== undefined
+    ? Math.min(routeAt, mono, wall ?? Number.POSITIVE_INFINITY)
+    : wall !== undefined
+      ? Math.min(routeAt, wall, finite(lastFreeAt) ? lastFreeAt : free)
+      : Math.min(routeAt, free);
+  const timeout = hookTimeoutOf(headers[HOOK_TIMEOUT_HEADER]);
+  return timeout === undefined ? { arrivedAt } : { arrivedAt, replyBy: arrivedAt + timeout - hookReplyMargin(timeout) };
+}
+
+export function hookReadBy(arrival: HostHookArrival, deadlineMs?: number): number {
+  const deadline = hostDeadlineMs(deadlineMs);
+  const own = deadline === Number.POSITIVE_INFINITY ? (arrival.replyBy === undefined ? arrival.arrivedAt + DEFAULT_HOST_DEADLINE_MS : Number.POSITIVE_INFINITY) : arrival.arrivedAt + deadline;
+  return Math.min(arrival.replyBy ?? Number.POSITIVE_INFINITY, own);
+}
+
+function statedDeadlineMs(hook: HostHookHandler): number | undefined {
+  try {
+    const d: unknown = hook.deadlineMs;
+    return typeof d === "number" ? d : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+const BODY_LATE: unique symbol = Symbol("body-late");
+
+function readBody(req: IncomingMessage, maxBytes: number, by: number): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const settle = (err: unknown, body?: Buffer): void => {
+      if (settled) return;
+      settled = true;
+      if (timer !== undefined) clearTimeout(timer);
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("close", onClose);
+      if (body !== undefined) resolve(body);
+      else reject(err);
+    };
+    const onData = (c: Buffer): void => {
+      size += c.length;
+      if (size > maxBytes) settle(new ServiceError(413, `body exceeds ${maxBytes} bytes`));
+      else chunks.push(c);
+    };
+    const onEnd = (): void => settle(undefined, Buffer.concat(chunks));
+    const onError = (e: unknown): void => settle(e);
+    const onClose = (): void => settle(new Error("the request closed before its body ended"));
+    if (Number.isFinite(by)) timer = setTimeout(() => settle(BODY_LATE), Math.max(1, Math.min(by - performance.now(), MAX_TIMER_MS)));
+    req.on("data", onData);
+    req.once("end", onEnd);
+    req.once("error", onError);
+    req.once("close", onClose);
+  });
+}
+
+export async function readHookBody(req: IncomingMessage, maxBytes: number, by: number): Promise<Buffer | undefined> {
+  try {
+    return await readBody(req, maxBytes, by);
+  } catch {
+    return undefined;
+  }
+}
+
+const unreported = new WeakMap<object, Set<() => void>>();
+
+function untilClosed(conn: import("node:net").Socket, gone: () => void): () => void {
+  let left = unreported.get(conn);
+  if (left === undefined) {
+    const each = new Set<() => void>();
+    left = each;
+    unreported.set(conn, each);
+    conn.once("close", () => {
+      unreported.delete(conn);
+      for (const g of [...each]) g();
+    });
+  }
+  const mine = left;
+  mine.add(gone);
+  return () => mine.delete(gone);
+}
+
+export function sendHookReply(res: ServerResponse, text: string, report: (finished: boolean) => void): void {
+  let reported = false;
+  let release = (): void => undefined;
+  const once = (finished: boolean): void => {
+    if (reported) return;
+    reported = true;
+    release();
+    try {
+      report(finished);
+    } catch {
+    }
+  };
+  const conn = res.req.socket;
+  if (res.destroyed || conn.destroyed) {
+    once(false);
+    return;
+  }
+  const head = { "content-type": "application/json", "content-length": String(Buffer.byteLength(text, "utf8")) };
+  if (res.req.method === "HEAD") {
+    res.writeHead(200, head);
+    res.end();
+    once(false);
+    return;
+  }
+  release = untilClosed(conn, () => once(false));
+  res.once("close", () => once(false));
+  res.writeHead(200, head);
+  res.write(text, "utf8", (err?: unknown) => once(err === undefined || err === null));
+  res.end();
+}
+
+export const HOOK_HEARTBEAT_MS = 25;
+
+export class LoopHeartbeat {
+  private free: number;
+  private readonly accepted = new WeakMap<object, { readonly floor: number; readonly free: number }>();
+  private readonly busy = new Map<object, number>();
+  private readonly timer: ReturnType<typeof setInterval>;
+
+  constructor(intervalMs: number = HOOK_HEARTBEAT_MS) {
+    const every = Number.isFinite(intervalMs) && intervalMs >= 1 && intervalMs <= MAX_TIMER_MS ? intervalMs : HOOK_HEARTBEAT_MS;
+    this.free = noteHeartbeatOffset();
+    this.timer = setInterval(() => {
+      const ticked = noteHeartbeatOffset();
+      setImmediate(() => {
+        if (ticked > this.free) this.free = ticked;
+      });
+    }, every);
+    this.timer.unref();
+  }
+
+  lastFree(): number {
+    return this.free;
+  }
+
+  connected(socket: object): void {
+    const at = this.floor();
+    this.accepted.set(socket, { floor: at, free: this.free });
+    this.busy.set(socket, at);
+    setImmediate(() => setImmediate(() => {
+      if (this.accepted.delete(socket)) this.busy.delete(socket);
+    }));
+  }
+
+  private floor(): number {
+    let at = this.free;
+    for (const t of this.busy.values()) if (t < at) at = t;
+    return at;
+  }
+
+  finished(socket: object | null | undefined): void {
+    if (typeof socket === "object" && socket !== null) this.busy.delete(socket);
+  }
+
+  freeFor(socket: object | null | undefined): number {
+    return this.timesFor(socket).floor;
+  }
+
+  timesFor(socket: object | null | undefined): { readonly floor: number; readonly free: number } {
+    if (typeof socket === "object" && socket !== null) {
+      const atAccept = this.accepted.get(socket);
+      if (atAccept !== undefined) {
+        this.accepted.delete(socket);
+        return atAccept;
+      }
+      const at = this.floor();
+      this.busy.set(socket, at);
+      return { floor: at, free: this.free };
+    }
+    return { floor: this.floor(), free: this.free };
+  }
+
+  stop(): void {
+    clearInterval(this.timer);
+  }
+}
+
 export interface HostHookHandler {
-  handle(payload: unknown): Promise<HostHookReply<string> | undefined>;
+  handle(payload: unknown, arrival?: HostHookArrival): Promise<HostHookReply<string> | undefined>;
+  readonly deadlineMs?: number | undefined;
+  flushed?(reply: HostHookReply<string>): void;
+  unflushed?(reply: HostHookReply<string>): void;
 }
 
 export interface HttpServiceOptions {
@@ -27,6 +335,7 @@ export interface HttpService {
   readonly port: number;
   readonly socketPath?: string;
   close(): Promise<void>;
+  endConnections(): void;
 }
 
 async function readJson(req: IncomingMessage, maxBytes: number): Promise<Record<string, unknown>> {
@@ -37,7 +346,11 @@ async function readJson(req: IncomingMessage, maxBytes: number): Promise<Record<
     if (size > maxBytes) throw new ServiceError(413, `body exceeds ${maxBytes} bytes`);
     chunks.push(c as Buffer);
   }
-  const text = Buffer.concat(chunks).toString("utf8");
+  return parseJsonBody(Buffer.concat(chunks));
+}
+
+function parseJsonBody(body: Buffer): Record<string, unknown> {
+  const text = body.toString("utf8");
   if (text.trim() === "") return {};
   try {
     const v: unknown = JSON.parse(text);
@@ -48,8 +361,9 @@ async function readJson(req: IncomingMessage, maxBytes: number): Promise<Record<
 }
 
 function json(res: ServerResponse, status: number, body: unknown): void {
+  const text = JSON.stringify(body) + "\n";
   res.writeHead(status, { "content-type": "application/json" });
-  res.end(JSON.stringify(body) + "\n");
+  res.end(text);
 }
 
 function noContent(res: ServerResponse): void {
@@ -150,8 +464,17 @@ export async function serveHttp(handlers: ServiceHandlers, opts: HttpServiceOpti
     throw new Error("serveHttp: a non-loopback host needs allowedHosts — the Host header check cannot be derived for it");
   }
   let allowed: ReadonlySet<string> | "socket" | "pending" = "pending";
+  const heartbeat = opts.hook !== undefined ? new LoopHeartbeat() : undefined;
 
   const server = createServer(async (req, res) => {
+    const arrivedAt = performance.now();
+    const free = heartbeat?.timesFor(req.socket);
+    if (heartbeat !== undefined) {
+      const sock = req.socket;
+      const done = (): void => heartbeat.finished(sock);
+      res.once("finish", done);
+      res.once("close", done);
+    }
     if (allowed === "pending" || requestRefusal(req.headers, allowed === "socket" ? undefined : allowed) !== undefined) {
       res.writeHead(403, { "content-type": "application/json", connection: "close" });
       res.end('{"error":"forbidden"}\n');
@@ -160,32 +483,59 @@ export async function serveHttp(handlers: ServiceHandlers, opts: HttpServiceOpti
     try {
       const url = new URL(req.url ?? "/", "http://localhost");
       const method = req.method ?? "GET";
+      if (!(method === "POST" && url.pathname === "/hook")) heartbeat?.finished(req.socket);
       if (method === "GET" && url.pathname === "/health") return json(res, 200, handlers.health());
       if (method === "GET" && url.pathname === "/recall") {
         const kRaw = url.searchParams.get("k");
         const asOfRaw = url.searchParams.get("asOfEpoch");
+        const text = parseRecallTextFlag(url.searchParams.getAll("text"));
         return json(res, 200, await handlers.recall({
           q: url.searchParams.get("q") ?? "",
           ...(kRaw !== null ? { k: Number(kRaw) } : {}),
           ...(asOfRaw !== null ? { asOfEpoch: Number(asOfRaw) } : {}),
+          ...(text !== undefined ? { text } : {}),
         }));
       }
       if (method === "POST" && url.pathname === "/hook" && opts.hook !== undefined) {
+        const hook = opts.hook;
+        const arrival = hookArrivalOf(req.headers, arrivedAt, free?.floor, free?.free);
         let payload: Record<string, unknown>;
         try {
-          payload = await readJson(req, maxBody);
-        } catch {
+          payload = parseJsonBody(await readBody(req, maxBody, hookReadBy(arrival, statedDeadlineMs(hook))));
+        } catch (e) {
+          if (e === BODY_LATE) {
+            res.writeHead(204, { connection: "close" });
+            res.end();
+            return;
+          }
           return noContent(res);
         }
         let reply: HostHookReply<string> | undefined;
+        let reportsFlush = false;
         try {
-          reply = await opts.hook.handle(payload);
+          reportsFlush = typeof hook.flushed === "function";
+          reply = await hook.handle(payload, reportsFlush ? { ...arrival, reportsFlush: true } : arrival);
         } catch {
           reply = undefined;
         }
         if (reply === undefined) return noContent(res);
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(serializeHostReply(reply));
+        const sent = reply;
+        const report = (finished: boolean): void => {
+          if (!reportsFlush) return;
+          try {
+            if (finished) hook.flushed?.(sent);
+            else hook.unflushed?.(sent);
+          } catch {
+          }
+        };
+        let text: string;
+        try {
+          text = serializeHostReply(sent);
+        } catch {
+          report(false);
+          return noContent(res);
+        }
+        sendHookReply(res, text, report);
         return;
       }
       if (method === "POST" && url.pathname === "/inject") {
@@ -225,12 +575,27 @@ export async function serveHttp(handlers: ServiceHandlers, opts: HttpServiceOpti
       }
       json(res, 404, { error: "not found" });
     } catch (e) {
+      if (res.headersSent) {
+        res.destroy();
+        return;
+      }
       if (e instanceof ServiceError) return json(res, e.status, { error: e.message });
       json(res, 500, { error: (e as Error).message });
     }
   });
 
-  return new Promise((resolve, reject) => {
+  return new Promise((resolve, rejectListen) => {
+    const reject = (e: unknown): void => {
+      heartbeat?.stop();
+      rejectListen(e);
+    };
+    server.once("close", () => heartbeat?.stop());
+    if (heartbeat !== undefined) {
+      server.on("connection", (socket: import("node:net").Socket) => {
+        heartbeat.connected(socket);
+        socket.once("close", () => heartbeat.finished(socket));
+      });
+    }
     const onListening = (): void => {
       let port = 0;
       if (socketPath !== undefined) {
@@ -250,6 +615,7 @@ export async function serveHttp(handlers: ServiceHandlers, opts: HttpServiceOpti
         port,
         ...(socketPath !== undefined ? { socketPath } : {}),
         close: () => new Promise<void>((done, fail) => server.close((err) => (err ? fail(err) : done()))),
+        endConnections: () => server.closeAllConnections(),
       });
     };
     if (socketPath !== undefined) {

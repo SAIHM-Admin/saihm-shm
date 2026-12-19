@@ -15,6 +15,7 @@ export interface RecalledBody {
   readonly tier: string;
   readonly partial?: boolean;
   readonly seq?: string;
+  readonly commitment?: string;
 }
 
 export interface OwnCellRead {
@@ -34,7 +35,10 @@ export interface SaihmReadPort {
   readIndex(): Promise<IndexEntry[]>;
   recallByQuery(query: string, opts?: RecallOptions): Promise<RecalledBody[]>;
   recallByQueryWithMeta?(query: string, opts?: RecallOptions): Promise<RecallAnswer>;
-  listVersionsPage?(after?: string): Promise<ListingPage>;
+  listVersionsPage?(after?: string, opts?: { readonly signal?: AbortSignal }): Promise<ListingPage>;
+  labelOfBody?(plaintext: string): string;
+  readonly readsCurrent?: boolean;
+  readsCurrentFor?(cellId: string): boolean;
   recallOwn?(cellId: string): Promise<{ readonly found: OwnCellRead | null; readonly servedBy?: string; readonly asOf?: string }>;
   readShared?(
     sharerAgentIdHash: string,

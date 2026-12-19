@@ -17,8 +17,11 @@ export interface InMemorySaihmPortOptions {
   readonly cellIdHexLength?: 32 | 64;
 }
 
+const labelOf = (body: string): string => body.slice(0, 120);
+
 export class InMemorySaihmPort implements SaihmPort {
   readonly tenantId: string;
+  readonly readsCurrent = true;
   readonly agentIdHash: string | undefined;
   private readonly cells = new Map<string, Cell>();
   private readonly order: string[] = [];
@@ -37,12 +40,16 @@ export class InMemorySaihmPort implements SaihmPort {
     this.cellIdHexLength = opts.cellIdHexLength === 32 ? 32 : 64;
   }
 
+  labelOfBody(plaintext: string): string {
+    return labelOf(plaintext);
+  }
+
   async readIndex(): Promise<IndexEntry[]> {
     return this.order.map((id) => {
       const c = this.cells.get(id)!;
       return {
         cellId: c.cellId,
-        label: (c.body ?? "").slice(0, 120),
+        label: labelOf(c.body ?? ""),
         epoch: c.epoch,
         byteSize: c.body === undefined ? 0 : Buffer.byteLength(c.body, "utf8"),
         tier: "memory",

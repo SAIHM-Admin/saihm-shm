@@ -1,13 +1,17 @@
+import { AGENT_ID_PATTERN } from "../inject/window.js";
+
 export type HostEventName = "UserPromptSubmit" | "PreToolUse";
 
 export const HOST_EVENT_FIELDS: Readonly<Record<HostEventName, readonly string[]>> = {
-  UserPromptSubmit: ["hook_event_name", "session_id", "transcript_path", "prompt", "user_input"],
-  PreToolUse: ["hook_event_name", "session_id", "transcript_path", "tool_name", "tool_input"],
+  UserPromptSubmit: ["hook_event_name", "session_id", "transcript_path", "agent_id", "agent_type", "prompt", "user_input"],
+  PreToolUse: ["hook_event_name", "session_id", "transcript_path", "agent_id", "agent_type", "tool_name", "tool_input"],
 };
 
 interface EventBase {
   readonly sessionId?: string;
   readonly transcriptPath?: string;
+  readonly agentId?: string;
+  readonly agentType?: string;
 }
 
 export interface PromptEvent extends EventBase {
@@ -27,6 +31,8 @@ export type HostEvent = PromptEvent | ActionEvent;
 
 const SESSION_ID = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,127}$/;
 
+const AGENT_TYPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$/;
+
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -44,9 +50,13 @@ export function parseHostEvent(payload: unknown): HostEvent | undefined {
   if (eventName === undefined) return undefined;
   const sid = own(payload, "session_id");
   const tp = own(payload, "transcript_path");
+  const aid = own(payload, "agent_id");
+  const aty = own(payload, "agent_type");
   const base: EventBase = {
     ...(typeof sid === "string" && SESSION_ID.test(sid) ? { sessionId: sid } : {}),
     ...(typeof tp === "string" && tp !== "" ? { transcriptPath: tp } : {}),
+    ...(aid === undefined ? {} : { agentId: typeof aid === "string" && AGENT_ID_PATTERN.test(aid) ? aid : "" }),
+    ...(typeof aty === "string" && AGENT_TYPE.test(aty) ? { agentType: aty } : {}),
   };
   if (eventName === "UserPromptSubmit") {
     const a = own(payload, "prompt");

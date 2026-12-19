@@ -5,7 +5,7 @@ import type {
 import { IgnoredParameterError, SaihmTransportError } from "./types.js";
 import { guardContent, guardShare } from "./share_guard.js";
 
-export type McpToolCaller = (toolName: string, args: Readonly<Record<string, unknown>>) => Promise<unknown>;
+export type McpToolCaller = (toolName: string, args: Readonly<Record<string, unknown>>, opts?: { readonly signal?: AbortSignal }) => Promise<unknown>;
 
 export interface McpClientConfig {
   readonly endpoint: string;
@@ -68,7 +68,7 @@ export class McpSaihmClient implements SaihmPort {
     if (callTool === undefined) {
       throw new SaihmTransportError(`McpSaihmClient.${what}: no callTool supplied (endpoint=${this.cfg.endpoint})`);
     }
-    return async (toolName, args) => unwrapToolResult(await callTool(toolName, args), { requireObject });
+    return async (toolName, args, opts) => unwrapToolResult(await (opts?.signal !== undefined ? callTool(toolName, args, { signal: opts.signal }) : callTool(toolName, args)), { requireObject });
   }
 
   async status(): Promise<Readonly<Record<string, unknown>>> {
@@ -100,6 +100,7 @@ export class McpSaihmClient implements SaihmPort {
   async recallByQueryWithMeta(query: string, _opts?: RecallOptions): Promise<RecallAnswer> {
     const q = query.trim();
     if (q.length === 0) throw new SaihmTransportError("empty query rejected (would recall every cell)");
+    if (q.replace(/"/g, " ").trim().length === 0) throw new SaihmTransportError("a query with no words rejected (only double quotes and spaces would recall every cell)");
     const call = this.caller("recallByQuery");
     let raw: unknown;
     try {
@@ -115,7 +116,12 @@ export class McpSaihmClient implements SaihmPort {
       const r = asRecord(m);
       if (typeof r["cellId"] !== "string" || typeof r["plaintext"] !== "string") continue;
       const seq = r["seq"];
-      out.push({ cellId: r["cellId"], plaintext: r["plaintext"], epoch: 0, tier: "saihm", ...(typeof seq === "string" && DECIMAL.test(seq) ? { seq } : {}) });
+      const commitment = r["commitment"];
+      out.push({
+        cellId: r["cellId"], plaintext: r["plaintext"], epoch: 0, tier: "saihm",
+        ...(typeof seq === "string" && DECIMAL.test(seq) ? { seq } : {}),
+        ...(typeof commitment === "string" && HEX64.test(commitment) ? { commitment } : {}),
+      });
     }
     return { bodies: out, ...servedByOf(rec), ...asOfOf(rec) };
   }
@@ -155,12 +161,12 @@ export class McpSaihmClient implements SaihmPort {
     return { found: { cellId, seq, commitment, plaintext }, ...meta };
   }
 
-  async listVersionsPage(after?: string): Promise<ListingPage> {
+  async listVersionsPage(after?: string, opts?: { readonly signal?: AbortSignal }): Promise<ListingPage> {
     if (after !== undefined && (typeof after !== "string" || after === "")) throw new SaihmTransportError("listVersionsPage refused: an empty `after`");
     const call = this.caller("listVersionsPage");
     let raw: unknown;
     try {
-      raw = await call("saihm_recall", { listOnly: true, ...(after !== undefined ? { after } : {}) });
+      raw = await call("saihm_recall", { listOnly: true, ...(after !== undefined ? { after } : {}) }, opts?.signal !== undefined ? { signal: opts.signal } : undefined);
     } catch (e) {
       throw new SaihmTransportError("listVersionsPage: saihm_recall failed", e);
     }

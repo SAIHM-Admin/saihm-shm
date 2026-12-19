@@ -8,7 +8,7 @@ Bug reports and suggestions are welcome as GitHub issues. Please leave memory co
 
 ## Code contributions
 
-SHM accepts code contributions only under a Contributor License Agreement (CLA) that grants SAIHM Project the right to license each contribution under this repository's licence and under any later licence of the project. Until that agreement is published in this repository, pull requests cannot be merged; please open an issue to propose a change.
+SHM accepts code contributions only under a Contributor License Agreement (CLA) that grants SAIHM, Inc. the right to license each contribution under this repository's license and under any later license of the project. Until that agreement is published in this repository, pull requests cannot be merged; please open an issue to propose a change.
 
 ## Security
 

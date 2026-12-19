@@ -151,7 +151,7 @@ export class HnswStore implements VectorStore {
         const cap = this.mMax(lc);
         const nl = this.links[n]![lc]!;
         if (nl.length > cap) {
-          const cands = nl.map((x) => ({ d: this.dist(this.vectors[n]!, x), id: x }));
+          const cands = nl.filter((x) => !this.deleted[x]).map((x) => ({ d: this.dist(this.vectors[n]!, x), id: x }));
           this.links[n]![lc] = this.selectNeighbors(this.vectors[n]!, cands, cap);
         }
       }
@@ -262,6 +262,12 @@ export class HnswStore implements VectorStore {
       hits.push({ id: found[i]!.id, score: 1 - found[i]!.d });
     }
     return hits;
+  }
+
+  add(id: number, vec: Float32Array): void {
+    if (id !== this.vectors.length) throw new Error(`HnswStore: add expects the next node id ${this.vectors.length}, got ${id}`);
+    if (vec.length !== this.dim) throw new Error(`HnswStore: vector for id ${id} has dim ${vec.length}, store dim ${this.dim} (fail-closed)`);
+    this.insert(id, vec);
   }
 
   remove(id: number): boolean {

@@ -48,13 +48,46 @@ export class WarmIndex {
     return new WarmIndex(retriever, stats, ingest, rows, store, space);
   }
 
+  private rewriteOwed = false;
+
   async onErased(cellId: string): Promise<void> {
-    const inRam = this.retriever.forget(cellId);
+    return this.onErasedMany([cellId]);
+  }
+
+  async onErasedMany(cellIds: readonly string[]): Promise<void> {
+    let changed = false;
+    for (const cellId of cellIds) if (this.retriever.forget(cellId)) changed = true;
+    const drop = new Set(cellIds);
     const before = this.rows.length;
-    this.rows = this.rows.filter((r) => r.cellId !== cellId);
-    if (this.rows.length === before && !inRam) return;
+    if (drop.size > 0) this.rows = this.rows.filter((r) => !drop.has(r.cellId));
+    if (this.rows.length !== before) changed = true;
+    if (changed) return this.rewrite();
+    return this.chain.then(() => (this.rewriteOwed ? this.rewrite() : undefined));
+  }
+
+  private diskShut = false;
+  refusedAfterClose = 0;
+  async shutDisk(): Promise<void> {
+    await this.flush();
+    this.diskShut = true;
+  }
+  private refuse(): Promise<void> {
+    this.refusedAfterClose++;
+    return Promise.resolve();
+  }
+
+  private rewrite(): Promise<void> {
+    if (this.diskShut) return this.refuse();
     const rowsSnapshot = this.rows;
-    const run = this.chain.then(() => this.store.save(rowsSnapshot, this.space));
+    const run = this.chain.then(() => (this.diskShut ? this.refuse() : this.store.save(rowsSnapshot, this.space))).then(
+      () => {
+        this.rewriteOwed = false;
+      },
+      (e: unknown) => {
+        this.rewriteOwed = true;
+        throw e;
+      },
+    );
     this.chain = run.catch(() => {});
     return run;
   }

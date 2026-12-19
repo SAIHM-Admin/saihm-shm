@@ -3,7 +3,9 @@ export {
   assembleComplianceReport,
   renderComplianceReport,
   type ComplianceOptions,
+  type ComplianceRefresh,
   type ComplianceReport,
+  type ComplianceRowsReturn,
   type ComplianceSection,
   type SectionStatus,
 } from "./report.js";

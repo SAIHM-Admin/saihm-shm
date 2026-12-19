@@ -46,6 +46,6 @@ export function compareBuild(running: string | undefined, onDisk: string): Build
     message:
       running === undefined
         ? `the running process reports no build fingerprint, so it predates this check — restart it before trusting a feature-dependent result (disk is ${onDisk})`
-        : `the running process started from sources ${running}, but disk is now ${onDisk} — restart it, or its behaviour is the OLD code regardless of what the file says`,
+        : `the running process started from sources ${running}, but disk is now ${onDisk} — restart it, or its behavior is the OLD code regardless of what the file says`,
   };
 }

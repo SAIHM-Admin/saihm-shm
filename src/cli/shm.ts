@@ -1,0 +1,165 @@
+#!/usr/bin/env node
+import { realpathSync } from "node:fs";
+import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
+import type { OutputLoss } from "./serve.js";
+
+export const USAGE = [
+  "usage: shm <command> [options]",
+  "",
+  "commands:",
+  "  setup    create SHM's home, store key and config, and add SHM's Claude Code hook entries to a project",
+  "  status   show the Node version, SHM's home, whether the store key is present, and whether the service answers",
+  "  serve    run the resident service on the unix socket in SHM's home",
+  "  hook     the hook client a coding host runs (reads the hook input on stdin)",
+  "  recall   recall by meaning, from the local service",
+  "  mcp      an MCP stdio server with one tool: recall by meaning",
+  "",
+  "run `shm <command> --help` for a command's options",
+].join("\n");
+
+export const MCP_USAGE = "usage: shm mcp   (an MCP stdio server with one tool, recall by meaning; a host starts it)";
+
+export interface CliIo {
+  out(line: string): void;
+  err(line: string): void;
+  confirm?: (question: string) => Promise<boolean>;
+  readonly outputGone?: Promise<OutputLoss>;
+}
+
+export interface WatchedStream {
+  readonly name: OutputLoss["stream"];
+  readonly stream: NodeJS.EventEmitter;
+}
+
+export function watchOutput(streams: readonly WatchedStream[]): Promise<OutputLoss> {
+  return new Promise<OutputLoss>((resolve) => {
+    for (const { name, stream } of streams) {
+      stream.on("error", (e: unknown) => {
+        const code = (e as NodeJS.ErrnoException | undefined)?.code;
+        if (code === "EPIPE") resolve({ stream: name, code });
+      });
+    }
+  });
+}
+
+let processOutput: Promise<OutputLoss> | undefined;
+
+export function watchProcessOutput(): Promise<OutputLoss> {
+  processOutput ??= watchOutput([{ name: "stdout", stream: process.stdout }, { name: "stderr", stream: process.stderr }]);
+  return processOutput;
+}
+
+export function processIo(): CliIo {
+  const io: CliIo = {
+    out: (line) => void process.stdout.write(`${line}\n`),
+    err: (line) => void process.stderr.write(`${line}\n`),
+    outputGone: watchProcessOutput(),
+  };
+  if (process.stdin.isTTY === true && process.stdout.isTTY === true) {
+    return {
+      ...io,
+      confirm: async (question) => {
+        const rl = createInterface({ input: process.stdin, output: process.stdout });
+        try {
+          return /^y(es)?$/i.test((await rl.question(question)).trim());
+        } finally {
+          rl.close();
+        }
+      },
+    };
+  }
+  return io;
+}
+
+export async function main(argv: readonly string[], io: CliIo = processIo()): Promise<number | undefined> {
+  const [command, ...rest] = argv;
+  switch (command) {
+    case "setup":
+      return (await import("./setup.js")).runSetup(rest, io);
+    case "status":
+      return (await import("./status.js")).runStatus(rest, io);
+    case "serve":
+      return (await import("./serve.js")).runServe(rest, io, io.outputGone !== undefined ? { outputGone: io.outputGone } : {});
+    case "hook":
+      await (await import("./hook.js")).runHook(rest);
+      return 0;
+    case "recall": {
+      const code: unknown = await (await import("./recall.js")).runRecall([...rest]);
+      return typeof code === "number" ? code : undefined;
+    }
+    case "mcp": {
+      if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
+        io.out(MCP_USAGE);
+        return 0;
+      }
+      if (rest.length > 0) {
+        io.err("shm mcp: takes no arguments");
+        io.err(MCP_USAGE);
+        return 2;
+      }
+      const code: unknown = await (await import("./mcp.js")).runMcp();
+      return typeof code === "number" ? code : undefined;
+    }
+    case "help":
+    case "--help":
+    case "-h":
+      io.out(USAGE);
+      return 0;
+    case undefined:
+      io.err(USAGE);
+      return 2;
+    default:
+      io.err(`shm: unknown command ${JSON.stringify(command)}`);
+      io.err(USAGE);
+      return 2;
+  }
+}
+
+export function exitWhenFlushed(
+  streams: readonly NodeJS.WritableStream[] = [process.stdout, process.stderr],
+  exit: () => void = () => process.exit(),
+): void {
+  let waiting = streams.length;
+  if (waiting === 0) {
+    exit();
+    return;
+  }
+  for (const s of streams) {
+    s.write("", () => {
+      waiting -= 1;
+      if (waiting === 0) exit();
+    });
+  }
+}
+
+function invokedDirectly(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined) return false;
+  try {
+    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (invokedDirectly()) {
+  const hook = process.argv[2] === "hook";
+  const serve = process.argv[2] === "serve";
+  main(process.argv.slice(2)).then(
+    (code) => {
+      if (hook) process.exitCode = 0;
+      else if (code !== undefined) process.exitCode = code;
+      if (serve) exitWhenFlushed();
+    },
+    (e: unknown) => {
+      if (hook) {
+        process.exitCode = 0;
+        return;
+      }
+      process.stderr.write(`shm: ${(e as Error)?.message ?? String(e)}\n`);
+      process.exitCode = 1;
+      if (serve) exitWhenFlushed();
+    },
+  );
+}

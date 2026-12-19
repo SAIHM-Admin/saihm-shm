@@ -28,6 +28,8 @@ export function newCallToken(): string {
 
 export const DEFAULT_MAX_LATEST_BYTES = 256 * 1024 * 1024;
 
+export const MAX_LATEST_BYTES_CEILING = Math.min(bufferConstants.MAX_LENGTH, 2 ** 32);
+
 export type LocalCode =
   | "shm_bad_argument"
   | "shm_dir_unsafe"
@@ -201,10 +203,10 @@ export class McpWarmStart implements WarmStart {
     }
     const offer = parseServerFeatures(cfg.status).warmStart;
     this.notOffered = offer.kind === "available" ? null : `features.warmStart is ${offer.kind}: ${offer.reason}`;
-    const offeredMax = offer.kind === "available" && offer.value.maxBytes >= 1 ? Math.min(offer.value.maxBytes, bufferConstants.MAX_LENGTH) : undefined;
+    const offeredMax = offer.kind === "available" && offer.value.maxBytes >= 1 ? Math.min(offer.value.maxBytes, MAX_LATEST_BYTES_CEILING) : undefined;
     const max = cfg.maxLatestBytes ?? offeredMax ?? DEFAULT_MAX_LATEST_BYTES;
-    if (!Number.isSafeInteger(max) || max < 1 || max > bufferConstants.MAX_LENGTH) {
-      throw new RangeError(`McpWarmStart: maxLatestBytes must be a whole number from 1 to ${bufferConstants.MAX_LENGTH}`);
+    if (!Number.isSafeInteger(max) || max < 1 || max > MAX_LATEST_BYTES_CEILING) {
+      throw new RangeError(`McpWarmStart: maxLatestBytes must be a whole number from 1 to ${MAX_LATEST_BYTES_CEILING}`);
     }
     this.callTool = cfg.callTool;
     this.uid = process.getuid();

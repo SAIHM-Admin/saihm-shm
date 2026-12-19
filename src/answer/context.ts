@@ -115,3 +115,7 @@ export function buildInjectionContext(
 export function countDataBoundaries(prompt: string, nonce: string): number {
   return prompt.split(`${STEM_OPEN}-${nonce} cell=`).length - 1;
 }
+
+export function fenceSafeId(id: string): string {
+  return id.replace(/[\s<>=\p{C}]/gu, "_");
+}

@@ -1,8 +1,8 @@
 import { open, readFile, realpath, unlink } from "node:fs/promises";
 import { writeFileAtomic } from "./atomic_write.js";
 import { ensureStateDir } from "./state_dir.js";
-import { readFileSync, unlinkSync } from "node:fs";
-import { hostname } from "node:os";
+import { readFileSync, readlinkSync, unlinkSync } from "node:fs";
+import { hostname, uptime } from "node:os";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 
@@ -14,6 +14,7 @@ export interface WriterLockHolder {
   readonly startedAt: string;
   readonly nonce: string;
   readonly owner?: string;
+  readonly boot?: string;
 }
 
 export type WriterLockRefusal = "held" | "held-in-process" | "foreign-host" | "unreadable" | "lost-race";
@@ -45,6 +46,7 @@ export interface WriterLockOptions {
   readonly isAlive?: (pid: number) => boolean;
   readonly now?: () => Date;
   readonly owner?: string;
+  readonly boot?: string;
 }
 
 interface Registry {
@@ -80,6 +82,31 @@ export function pidIsAlive(pid: number): boolean {
   }
 }
 
+export function livenessDomain(): string | undefined {
+  if (process.platform === "linux") {
+    try {
+      const boot = readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim();
+      const ns = readlinkSync("/proc/self/ns/pid");
+      return /^[0-9a-f-]{36}$/.test(boot) && /^pid:\[\d+\]$/.test(ns) ? `linux:${boot}:${ns}` : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  for (let i = 0; i < 3; i++) {
+    const before = Math.floor(Date.now() / 1000);
+    const up = uptime();
+    if (Math.floor(Date.now() / 1000) === before && Number.isFinite(up) && up > 0) return `boot:${before - Math.floor(up)}`;
+  }
+  return undefined;
+}
+
+export function sameLivenessDomain(a: string, b: string): boolean {
+  if (a === b) return true;
+  const x = /^boot:(\d{1,15})$/.exec(a);
+  const y = /^boot:(\d{1,15})$/.exec(b);
+  return x !== null && y !== null && Math.abs(Number(x[1]) - Number(y[1])) <= 1;
+}
+
 function parseHolder(text: string): WriterLockHolder | undefined {
   try {
     const o = JSON.parse(text) as Partial<WriterLockHolder>;
@@ -90,7 +117,8 @@ function parseHolder(text: string): WriterLockHolder | undefined {
       typeof o.nonce === "string" && o.nonce.length > 0 &&
       (o.owner === undefined || (typeof o.owner === "string" && o.owner.length > 0))
     ) {
-      return { pid: o.pid as number, host: o.host, startedAt: o.startedAt, nonce: o.nonce, ...(o.owner !== undefined ? { owner: o.owner } : {}) };
+      const boot = typeof o.boot === "string" && o.boot.length > 0 ? o.boot : undefined;
+      return { pid: o.pid as number, host: o.host, startedAt: o.startedAt, nonce: o.nonce, ...(o.owner !== undefined ? { owner: o.owner } : {}), ...(boot !== undefined ? { boot } : {}) };
     }
   } catch {
   }
@@ -123,7 +151,8 @@ export async function acquireWriterLock(dir: string, opts: WriterLockOptions = {
     return handle(key, path, real, shared);
   }
 
-  const holder: WriterLockHolder = { pid, host, startedAt: (opts.now?.() ?? new Date()).toISOString(), nonce: randomBytes(8).toString("hex"), ...(opts.owner !== undefined ? { owner: opts.owner } : {}) };
+  const boot = opts.boot ?? livenessDomain();
+  const holder: WriterLockHolder = { pid, host, startedAt: (opts.now?.() ?? new Date()).toISOString(), nonce: randomBytes(8).toString("hex"), ...(opts.owner !== undefined ? { owner: opts.owner } : {}), ...(boot !== undefined ? { boot } : {}) };
   const body = JSON.stringify(holder);
 
   let fh: Awaited<ReturnType<typeof open>> | undefined;
@@ -139,10 +168,11 @@ export async function acquireWriterLock(dir: string, opts: WriterLockOptions = {
     }
     const other = parseHolder(text);
     if (other === undefined) throw new StoreLockedError(path, "unreadable", undefined, "the lock file exists but is not a lock this build wrote; if no session runs on this directory, remove it by hand");
-    if (other.host !== host) throw new StoreLockedError(path, "foreign-host", other, `held by pid ${other.pid} on host ${other.host} since ${other.startedAt}; liveness cannot be checked from ${host} — if that process is gone, remove the file by hand`);
+    const renamed = other.host !== host && other.boot !== undefined && boot !== undefined && sameLivenessDomain(other.boot, boot);
+    if (other.host !== host && !renamed) throw new StoreLockedError(path, "foreign-host", other, `held by pid ${other.pid} on host ${other.host} since ${other.startedAt}; liveness cannot be checked from ${host} — if that process is gone, remove the file by hand`);
     if (isAlive(other.pid)) {
       const self = other.pid === pid ? ` — this process's own pid, but not a lock this process holds: a previous run that reused the pid, or another pid namespace sharing this host name; if no session runs on this directory, remove the file by hand` : "";
-      throw new StoreLockedError(path, "held", other, `held by pid ${other.pid} on this host since ${other.startedAt}${other.owner !== undefined ? ` for ${other.owner}` : ""}; ${describe(other, real)}${self}`);
+      throw new StoreLockedError(path, "held", other, `held by pid ${other.pid} on this host${renamed ? ` (then named ${other.host})` : ""} since ${other.startedAt}${other.owner !== undefined ? ` for ${other.owner}` : ""}; ${describe(other, real)}${self}`);
     }
     await writeFileAtomic(key, body);
     const after = parseHolder(await readFile(key, "utf8").catch(() => ""));

@@ -10,9 +10,19 @@ export interface ComplianceOptions {
   readonly wired?: Partial<Record<ComplianceSection, boolean>>;
   readonly notes?: readonly string[];
   readonly feedWiring?: FeedWiring;
+  readonly refresh?: ComplianceRefresh;
+  readonly rowsReturn?: ComplianceRowsReturn;
 }
 
 export type FeedWiring = "watching" | "opted-out" | "not-wired" | "unknown";
+
+export type ComplianceRowsReturn =
+  | { readonly mode: "following"; readonly runs: number; readonly failures: number }
+  | { readonly mode: "not-wired"; readonly reason: string };
+
+export type ComplianceRefresh =
+  | { readonly mode: "on" | "stopped"; readonly everyMs: number; readonly runs: number; readonly failures: number; readonly consecutiveFailures: number }
+  | { readonly mode: "off"; readonly reason: string };
 
 export interface ComplianceReport {
   readonly window: { readonly fromEpoch?: number; readonly toEpoch?: number };
@@ -80,6 +90,8 @@ export interface ComplianceReport {
     readonly durable: boolean | undefined;
     readonly lostDoubts: number;
   };
+  readonly refresh?: ComplianceRefresh;
+  readonly rowsReturn?: ComplianceRowsReturn;
   readonly notes: readonly string[];
 }
 
@@ -298,7 +310,7 @@ export function assembleComplianceReport(all: readonly AuditEvent[], opts: Compl
     events: events.length,
     undated,
     dropped,
-    complete: dropped === 0,
+    complete: dropped === 0 && !(opts.notes ?? []).some((n) => n.startsWith("open: ")),
     erasure: { status: status(erasureEvents, "erasure", opts.wired), events: erasureEvents, cells: [...erasedCells].sort() },
     cascade: { status: status(cascadeEvents, "cascade", opts.wired), events: cascadeEvents, forgotten: cascadeForgotten.size, refused: cascadeRefused, failed: cascadeFailed },
     injection: { status: status(turns, "injection", opts.wired), turns, fired, silent: turns - fired, budgeted, scoped, cells: injectedCells.size, dropped: injDropped },
@@ -319,6 +331,22 @@ export function assembleComplianceReport(all: readonly AuditEvent[], opts: Compl
       incompleteByReason: feedIncompleteByReason,
       incompleteAttestedLater: feedAttestedLater,
     },
+    ...(opts.refresh === undefined
+      ? {}
+      : {
+          refresh:
+            opts.refresh.mode === "off"
+              ? { mode: "off" as const, reason: opts.refresh.reason }
+              : { mode: opts.refresh.mode, everyMs: opts.refresh.everyMs, runs: opts.refresh.runs, failures: opts.refresh.failures, consecutiveFailures: opts.refresh.consecutiveFailures },
+        }),
+    ...(opts.rowsReturn === undefined
+      ? {}
+      : {
+          rowsReturn:
+            opts.rowsReturn.mode === "following"
+              ? { mode: "following" as const, runs: opts.rowsReturn.runs, failures: opts.rowsReturn.failures }
+              : { mode: "not-wired" as const, reason: opts.rowsReturn.reason },
+        }),
     notes,
   };
 }
@@ -343,6 +371,20 @@ export function renderComplianceReport(r: ComplianceReport): string {
   lines.push(`  paging [${r.paging.status}]: ${r.paging.events} move(s) · promotions ${r.paging.promotions} · evictions ${r.paging.evictions} · failed ${r.paging.failed}${Object.keys(r.paging.byReason).length > 0 ? ` · ${kv(r.paging.byReason)}` : ""}`);
   lines.push(`  feed [${r.feed.status}]: ${r.feed.lines} line(s) · consumed ${r.feed.consumed} · complete ${r.feed.complete} · incomplete ${r.feed.incomplete}${r.feed.incomplete > 0 ? ` (by reason ${kv(r.feed.incompleteByReason)}${r.feed.incompleteAttestedLater > 0 ? `; attested later ${r.feed.incompleteAttestedLater}` : ""})` : ""} · malformed ${r.feed.malformed} · foreign ${r.feed.foreign} · live-after-forget ${r.feed.liveAfterForget}${r.feed.consumed > 0 ? ` · max lag ${r.feed.maxLagMs}ms` : ""}${r.feed.consumed > 0 ? ` · by source ${kv(r.feed.bySource)}` : ""} · wiring ${r.feed.wiring}`);
   lines.push(`  reconciliation [${r.reconciliation.status}]: ${r.reconciliation.runs} run(s) · checked ${r.reconciliation.checked} · live ${r.reconciliation.live} · erased ${r.reconciliation.erased} · withheld ${r.reconciliation.withheld} · released ${r.reconciliation.released} · restored ${r.reconciliation.restored} · unverifiable ${r.reconciliation.unverifiable} · deferred ${r.reconciliation.deferred}${Object.keys(r.reconciliation.byMethod).length > 0 ? ` · by method ${kv(r.reconciliation.byMethod)}` : ""}${r.reconciliation.withheldCells.length > 0 ? ` · withheld [${r.reconciliation.withheldCells.join(", ")}]` : ""}`);
+  if (r.refresh !== undefined) {
+    lines.push(
+      r.refresh.mode === "off"
+        ? `  refresh [off]: ${r.refresh.reason}`
+        : `  refresh [${r.refresh.mode}]: every ${r.refresh.everyMs} ms · runs ${r.refresh.runs} · failures ${r.refresh.failures} · consecutive failures ${r.refresh.consecutiveFailures}`,
+    );
+  }
+  if (r.rowsReturn !== undefined) {
+    lines.push(
+      r.rowsReturn.mode === "following"
+        ? `  change-feed row returns [following]: index reads after a pull ${r.rowsReturn.runs} · failures ${r.rowsReturn.failures}`
+        : `  change-feed row returns [not-wired]: ${r.rowsReturn.reason}`,
+    );
+  }
   if (r.notes.length > 0) {
     lines.push("  notes:");
     for (const n of r.notes) lines.push(`    ${n}`);

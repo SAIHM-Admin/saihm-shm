@@ -1,7 +1,8 @@
-import { closeSync, openSync, readSync, realpathSync, statSync } from "node:fs";
+import { closeSync, lstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, isAbsolute, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { COMPACT_MARKER } from "../inject/population.js";
+import { AGENT_ID_PATTERN } from "../inject/window.js";
 
 export interface TranscriptCompactionOptions {
   readonly root?: string;
@@ -9,7 +10,7 @@ export interface TranscriptCompactionOptions {
   readonly marker?: string;
 }
 
-export type CompactCountOf = (transcriptPath: string | undefined, sessionId: string | undefined) => number | undefined;
+export type CompactCountOf = (transcriptPath: string | undefined, sessionId: string | undefined, agentId?: string) => number | undefined;
 
 export class TranscriptCompactionCounter {
   private readonly root: string;
@@ -19,17 +20,37 @@ export class TranscriptCompactionCounter {
 
   constructor(opts: TranscriptCompactionOptions = {}) {
     this.root = opts.root ?? `${homedir()}${sep}.claude`;
-    this.maxTracked = Number.isInteger(opts.maxTracked) && (opts.maxTracked as number) > 0 ? (opts.maxTracked as number) : 16;
+    this.maxTracked = Number.isInteger(opts.maxTracked) && (opts.maxTracked as number) > 0 ? (opts.maxTracked as number) : 64;
     this.marker = typeof opts.marker === "string" && opts.marker !== "" ? opts.marker : COMPACT_MARKER;
   }
 
-  count(transcriptPath: string | undefined, sessionId: string | undefined): number | undefined {
+  count(transcriptPath: string | undefined, sessionId: string | undefined, agentId?: string): number | undefined {
     try {
       if (typeof transcriptPath !== "string" || typeof sessionId !== "string" || sessionId === "") return undefined;
       if (!isAbsolute(transcriptPath) || basename(transcriptPath) !== `${sessionId}.jsonl`) return undefined;
-      const real = realpathSync(transcriptPath);
       const rootReal = realpathSync(this.root);
-      if (!real.startsWith(rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`)) return undefined;
+      const underRoot = (p: string): boolean => p.startsWith(rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`);
+      let target = transcriptPath;
+      if (agentId !== undefined) {
+        if (typeof agentId !== "string" || !AGENT_ID_PATTERN.test(agentId) || !AGENT_ID_PATTERN.test(sessionId)) return undefined;
+        if (normalize(transcriptPath) !== transcriptPath || transcriptPath.endsWith(sep)) return undefined;
+        const parentReal = realpathSync(transcriptPath);
+        if (!underRoot(parentReal) || basename(parentReal) !== `${sessionId}.jsonl` || !statSync(parentReal).isFile()) return undefined;
+        target = join(dirname(parentReal), sessionId, "subagents", `agent-${agentId}.jsonl`);
+      }
+      let real: string;
+      try {
+        real = realpathSync(target);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "ENOENT" || agentId !== undefined) throw e;
+        try {
+          lstatSync(target);
+          return undefined;
+        } catch { }
+        const parent = realpathSync(dirname(target));
+        return parent === rootReal || underRoot(parent) ? 0 : undefined;
+      }
+      if (!underRoot(real)) return undefined;
       const st = statSync(real);
       if (!st.isFile()) return undefined;
       const size = st.size;

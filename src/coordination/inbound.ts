@@ -36,7 +36,7 @@ export function sharerMatches(id: string, prefixes: readonly string[], what: str
     if (q.length < MIN_PREFIX) {
       throw new RangeError(
         `${what} prefix ${JSON.stringify(p)} is shorter than ${MIN_PREFIX} hex characters — ` +
-          `it would match a neighbourhood of unrelated agents`,
+          `it would match a neighborhood of unrelated agents`,
       );
     }
     if (norm.startsWith(q)) return true;

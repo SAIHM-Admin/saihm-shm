@@ -1,7 +1,7 @@
 import { randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
 import { chmod, readdir, readFile, rm, stat } from "node:fs/promises";
 import { statSync } from "node:fs";
-import { TEMP_NAME_OVERHEAD_MAX, writeFileAtomic } from "./atomic_write.js";
+import { removeDeadWriterTemps, removeDeadWriterTempsAll, removeStaleTempsIn, TEMP_NAME_OVERHEAD_MAX, writeFileAtomic } from "./atomic_write.js";
 import { requireDir } from "./require_dir.js";
 import { assertStateDir, ensureStateDir } from "./state_dir.js";
 import { join } from "node:path";
@@ -56,8 +56,13 @@ export interface BodyStore {
   get(cellId: string): Promise<BodyRecord | undefined>;
   put(body: BodyRecord): Promise<void>;
   delete(cellId: string): Promise<void>;
+  deleteMany?(cellIds: Iterable<string>, opts?: DeleteManyOptions): Promise<ReadonlyMap<string, unknown>>;
   has(cellId: string): Promise<boolean>;
   accepts?(cellId: string): boolean;
+}
+
+export interface DeleteManyOptions {
+  readonly keep?: (cellId: string) => boolean;
 }
 
 interface BodyHeader {
@@ -86,6 +91,8 @@ export class EncryptedBodyStore implements BodyStore {
   private readonly dir: string;
   private readonly injectedKey: Buffer | undefined;
   private cachedKey: Buffer | undefined;
+  private orphansRemoved = 0;
+  private orphanFailures = 0;
 
   constructor(cfg: EncryptedBodyStoreConfig) {
     this.dir = requireDir("EncryptedBodyStore", cfg.dir);
@@ -203,6 +210,29 @@ export class EncryptedBodyStore implements BodyStore {
     const path = this.filePathFor(cellId);
     if (path === undefined) return;
     await rm(path, { force: true });
+    await removeDeadWriterTemps(path);
+  }
+
+  async deleteMany(cellIds: Iterable<string>, opts: DeleteManyOptions = {}): Promise<ReadonlyMap<string, unknown>> {
+    const failed = new Map<string, unknown>();
+    const unlinked = new Map<string, string[]>();
+    for (const cellId of new Set(cellIds)) {
+      const path = this.filePathFor(cellId);
+      if (path === undefined) continue;
+      if (opts.keep?.(cellId) === true) continue;
+      try {
+        await rm(path, { force: true });
+      } catch (e) {
+        failed.set(cellId, e);
+        continue;
+      }
+      const ids = unlinked.get(path);
+      if (ids === undefined) unlinked.set(path, [cellId]);
+      else ids.push(cellId);
+    }
+    const swept = await removeDeadWriterTempsAll(unlinked.keys());
+    for (const [path, e] of swept.failed) for (const cellId of unlinked.get(path) ?? []) failed.set(cellId, e);
+    return failed;
   }
 
   async list(): Promise<string[]> {
@@ -213,12 +243,27 @@ export class EncryptedBodyStore implements BodyStore {
       if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return [];
       throw e;
     }
+    await this.sweepOrphanTemps(names);
     const out: string[] = [];
     for (const n of names) {
       const id = idOfName(n);
       if (id !== undefined) out.push(id);
     }
     return out;
+  }
+
+  private async sweepOrphanTemps(names: readonly string[]): Promise<void> {
+    try {
+      const r = await removeStaleTempsIn(this.dir, names, (target) => idOfName(target) !== undefined);
+      this.orphansRemoved += r.removed;
+      this.orphanFailures += r.failed;
+    } catch {
+      this.orphanFailures++;
+    }
+  }
+
+  get orphanTempSweep(): { readonly removed: number; readonly failures: number } {
+    return { removed: this.orphansRemoved, failures: this.orphanFailures };
   }
 
   async presence(cellId: string): Promise<AtRestPresence> {

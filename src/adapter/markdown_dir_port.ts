@@ -1,4 +1,6 @@
-import { readdir, readFile, stat } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { lstatSync, readdirSync } from "node:fs";
+import { lstat, readdir, readFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import type { IndexEntry, RecalledBody, SaihmReadPort } from "../saihm_client/types.js";
 import type { LifecycleStamp, StampLookup, StampSource } from "../retrieval/thread_lifecycle.js";
@@ -45,18 +47,69 @@ interface Doc {
   readonly byteSize: number;
 }
 
+export interface MarkdownSelection {
+  readonly extensions: readonly string[];
+  readonly exclude: ReadonlySet<string>;
+  readonly maxFileBytes: number;
+}
+
+export function markdownSelection(opts: Pick<MarkdownDirPortOptions, "extensions" | "exclude" | "maxFileBytes"> = {}): MarkdownSelection {
+  return {
+    extensions: (opts.extensions ?? DEFAULTS.extensions).map((e) => e.toLowerCase()),
+    exclude: new Set(opts.exclude ?? []),
+    maxFileBytes: posInt(opts.maxFileBytes, DEFAULTS.maxFileBytes),
+  };
+}
+
+export function selectsEntry(sel: MarkdownSelection, entry: { readonly name: string; isFile(): boolean }): boolean {
+  return entry.isFile() && sel.extensions.includes(extname(entry.name).toLowerCase()) && !sel.exclude.has(entry.name);
+}
+
+export function selectsSize(sel: MarkdownSelection, size: number): boolean {
+  return size <= sel.maxFileBytes;
+}
+
+export interface SelectedFileMeta {
+  readonly name: string;
+  readonly size: bigint;
+  readonly mtimeNs: bigint;
+  readonly ctimeNs: bigint;
+  readonly ino: bigint;
+}
+
+export function freshnessOf(files: readonly SelectedFileMeta[]): string {
+  const h = createHash("sha256");
+  for (const f of [...files].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+    h.update(`${f.name}\u0000${f.size}\u0000${f.mtimeNs}\u0000${f.ctimeNs}\u0000${f.ino}\n`, "utf8");
+  }
+  return h.digest("hex");
+}
+
+export function selectedFileMeta(dir: string, sel: MarkdownSelection): SelectedFileMeta[] {
+  const out: SelectedFileMeta[] = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (!selectsEntry(sel, entry)) continue;
+    const st = lstatSync(join(dir, entry.name), { bigint: true, throwIfNoEntry: false });
+    if (st === undefined || !st.isFile() || !selectsSize(sel, Number(st.size))) continue;
+    out.push({ name: entry.name, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino });
+  }
+  return out;
+}
+
 export type { StampSource } from "../retrieval/thread_lifecycle.js";
 
 export class MarkdownDirPort implements SaihmReadPort, StampSource {
   readonly tenantId: string;
+  readonly readsCurrent = true;
+  private scansBegun = 0;
+  private docsScan = 0;
   private readonly dir: string;
-  private readonly extensions: readonly string[];
-  private readonly exclude: ReadonlySet<string>;
+  private readonly selection: MarkdownSelection;
   private readonly labelChars: number;
-  private readonly maxFileBytes: number;
   private readonly recallCap: number;
   private docs: readonly Doc[] = [];
   private stampMap = new Map<string, LifecycleStamp>();
+  private typeMap = new Map<string, string>();
   private skippedTooLarge = 0;
   private skippedVanished = 0;
   private datedCount = 0;
@@ -64,14 +117,19 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
   constructor(opts: MarkdownDirPortOptions) {
     this.dir = opts.dir;
     this.tenantId = opts.tenantId ?? "local";
-    this.extensions = (opts.extensions ?? DEFAULTS.extensions).map((e) => e.toLowerCase());
-    this.exclude = new Set(opts.exclude ?? []);
+    this.selection = markdownSelection(opts);
     this.labelChars = posInt(opts.labelChars, DEFAULTS.labelChars);
-    this.maxFileBytes = posInt(opts.maxFileBytes, DEFAULTS.maxFileBytes);
     this.recallCap = posInt(opts.recallCap, DEFAULTS.recallCap);
   }
 
+  freshness(): string {
+    return freshnessOf(selectedFileMeta(this.dir, this.selection));
+  }
+
   readonly stampOf: StampLookup = (cellId: string): LifecycleStamp => this.stampMap.get(cellId) ?? {};
+  readonly typeOf = (cellId: string): string | undefined => this.typeMap.get(cellId);
+
+  readonly fileOf = (cellId: string): string | undefined => this.docs.find((d) => d.cellId === cellId)?.file;
 
   stamps(): ReadonlyMap<string, LifecycleStamp> {
     return this.stampMap;
@@ -92,15 +150,16 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
   }
 
   async readIndex(): Promise<IndexEntry[]> {
+    const scan = ++this.scansBegun;
     const entries = await readdir(this.dir, { withFileTypes: true });
     const names = entries
-      .filter((d) => d.isFile())
+      .filter((d) => selectsEntry(this.selection, d))
       .map((d) => d.name)
-      .filter((n) => this.extensions.includes(extname(n).toLowerCase()) && !this.exclude.has(n))
       .sort();
 
     const docs: Doc[] = [];
     const stamps = new Map<string, LifecycleStamp>();
+    const types = new Map<string, string>();
     const seen = new Map<string, string>();
     let skipped = 0;
     let vanished = 0;
@@ -110,7 +169,7 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
       const path = join(this.dir, name);
       let st;
       try {
-        st = await stat(path);
+        st = await lstat(path);
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "ENOENT") {
           vanished++;
@@ -118,7 +177,11 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
         }
         throw e;
       }
-      if (st.size > this.maxFileBytes) {
+      if (!st.isFile()) {
+        vanished++;
+        continue;
+      }
+      if (!selectsSize(this.selection, st.size)) {
         skipped++;
         continue;
       }
@@ -142,7 +205,7 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
         }
         throw e;
       }
-      const { label, stamp, body, epoch: authored } = describeDocument(text, this.labelChars);
+      const { label, stamp, body, epoch: authored, docType } = describeDocument(text, this.labelChars);
       if (authored !== undefined) dated++;
       docs.push({
         cellId,
@@ -154,13 +217,18 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
         byteSize: Buffer.byteLength(text, "utf8"),
       });
       stamps.set(cellId, stamp);
+      if (docType !== undefined) types.set(cellId, docType);
     }
 
-    this.docs = docs;
-    this.stampMap = stamps;
-    this.skippedTooLarge = skipped;
-    this.skippedVanished = vanished;
-    this.datedCount = dated;
+    if (scan > this.docsScan) {
+      this.docsScan = scan;
+      this.docs = docs;
+      this.stampMap = stamps;
+      this.typeMap = types;
+      this.skippedTooLarge = skipped;
+      this.skippedVanished = vanished;
+      this.datedCount = dated;
+    }
 
     return docs.map((d) => ({
       cellId: d.cellId,
@@ -202,20 +270,42 @@ export function federatedStampOf(
   sources: readonly StampedSource[],
   opts: { readonly separator?: string } = {},
 ): StampLookup {
-  const sep = opts.separator ?? "::";
-  if (sep.length === 0) throw new Error("federatedStampOf: separator must be non-empty");
-  const seen = new Set<string>();
-  for (const s of sources) {
-    if (s.tag.length === 0) throw new Error("federatedStampOf: source tag must be non-empty");
-    if (s.tag.includes(sep)) throw new Error(`federatedStampOf: source tag "${s.tag}" must not contain "${sep}"`);
-    if (seen.has(s.tag)) throw new Error(`federatedStampOf: duplicate source tag "${s.tag}"`);
-    seen.add(s.tag);
-  }
-  const prefixed = sources.map((s) => ({ prefix: `${s.tag}${sep}`, port: s.port }));
+  const prefixed = federatedPrefixes("federatedStampOf", sources, opts.separator);
   return (cellId: string): LifecycleStamp => {
     for (const p of prefixed) {
       if (cellId.startsWith(p.prefix)) return p.port.stamps().get(cellId.slice(p.prefix.length)) ?? {};
     }
     return {};
   };
+}
+
+export interface TypedSource {
+  readonly tag: string;
+  readonly port: { typeOf(cellId: string): string | undefined };
+}
+
+export function federatedTypeOf(
+  sources: readonly TypedSource[],
+  opts: { readonly separator?: string } = {},
+): (cellId: string) => string | undefined {
+  const prefixed = federatedPrefixes("federatedTypeOf", sources, opts.separator);
+  return (cellId: string): string | undefined => {
+    for (const p of prefixed) {
+      if (cellId.startsWith(p.prefix)) return p.port.typeOf(cellId.slice(p.prefix.length));
+    }
+    return undefined;
+  };
+}
+
+function federatedPrefixes<P>(who: string, sources: readonly { readonly tag: string; readonly port: P }[], separator: string | undefined): { readonly prefix: string; readonly port: P }[] {
+  const sep = separator ?? "::";
+  if (sep.length === 0) throw new Error(`${who}: separator must be non-empty`);
+  const seen = new Set<string>();
+  for (const s of sources) {
+    if (s.tag.length === 0) throw new Error(`${who}: source tag must be non-empty`);
+    if (s.tag.includes(sep)) throw new Error(`${who}: source tag "${s.tag}" must not contain "${sep}"`);
+    if (seen.has(s.tag)) throw new Error(`${who}: duplicate source tag "${s.tag}"`);
+    seen.add(s.tag);
+  }
+  return sources.map((s) => ({ prefix: `${s.tag}${sep}`, port: s.port }));
 }

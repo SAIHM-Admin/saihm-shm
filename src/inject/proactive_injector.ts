@@ -208,10 +208,11 @@ export class ProactiveInjector {
     }
 
     const result = { cue, injected, budget, usedChars, dropped };
+    const floorHeld = floor !== undefined && [...scoreOf.values()].every((v) => Number.isFinite(v));
     return {
       ...result,
       ...(maxTokens !== undefined ? { usedTokens } : {}),
-      ...(floor !== undefined ? { relevanceFloor: floor } : {}),
+      ...(floorHeld ? { relevanceFloor: floor } : {}),
       ...(scope !== undefined ? { scope: scope.name } : {}),
     };
   }

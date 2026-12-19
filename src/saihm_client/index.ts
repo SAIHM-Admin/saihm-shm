@@ -7,6 +7,11 @@ export { guardShare, guardContent, guardExpiry, hourEpochNow, expiryEpochHoursFr
 export { InMemorySaihmPort, type InMemorySaihmPortOptions } from "./in_memory_port.js";
 export { McpSaihmClient, unwrapToolResult, type McpClientConfig, type McpToolCaller, type OwnCellRead } from "./mcp_client.js";
 export { FederatedReadPort } from "./federated_port.js";
+export {
+  connectSaihmStdio, STDIO_PROTOCOL_VERSION, STDIO_ACCEPTED_PROTOCOL_VERSIONS, DEFAULT_STDIO_CALL_TIMEOUT_MS, DEFAULT_STDIO_START_TIMEOUT_MS,
+  DEFAULT_STDIO_CLOSE_GRACE_MS, DEFAULT_STDIO_MAX_MESSAGE_BYTES,
+  type SaihmStdioOptions, type SaihmStdioConnection, type SaihmStdioExit,
+} from "./stdio_connection.js";
 export type { FederatedSource, FederatedReadPortOptions } from "./federated_port.js";
 export {
   parseServerFeatures, parseLatencyObjective, SERVER_FEATURE_NAMES, READ_VERSION, MAX_LIST_ENTRIES, MAX_LABEL_LENGTH,

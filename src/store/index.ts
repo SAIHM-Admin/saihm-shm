@@ -9,7 +9,7 @@ export type { PersistedRow, StoreHeader, ExpectedSpace, LoadResult } from "./typ
 export { EncryptedIndexStore } from "./encrypted_store.js";
 export type { EncryptedIndexStoreConfig } from "./encrypted_store.js";
 export { EncryptedBodyStore } from "./body_store.js";
-export type { EncryptedBodyStoreConfig, BodyStore, BodyRecord, AtRestPresence } from "./body_store.js";
+export type { EncryptedBodyStoreConfig, BodyStore, BodyRecord, AtRestPresence, DeleteManyOptions } from "./body_store.js";
 export { buildWarmIndex, WarmIndex, verifyWarmIndex } from "./warm_index.js";
 export type {
   WarmBuildOpts,

@@ -11,8 +11,8 @@ export const DEFAULT_CLAIM_KINDS: readonly ClaimKind[] = [
 
 export const DEFAULT_PROVENANCE_MARKERS: readonly RegExp[] = [
   /\b(?:measured|verified|confirmed|observed|probed?|checked|as of)\b/i,
-  /\b\d{4}-\d{2}-\d{2}\b/,
-  /\b\d{2}:\d{2}(?::\d{2})?Z?\b/,
+  /\b\d{4}-\d{2}-\d{2}(?:\b|(?=[Tt]\d))/,
+  /(?:\b|(?<=\b\d{4}-\d{2}-\d{2}[Tt]))\d{2}:\d{2}(?::\d{2})?Z?\b/,
   /\b(?:git|npx|node|npm|cargo|kubectl|curl|sha256sum|wc|ls)\s/,
   /@\s?\d/,
 ];
@@ -78,10 +78,12 @@ export function findLiveStateClaims(
   cfg: Partial<ProvenanceConfig> = {},
 ): LiveStateClaim[] {
   const c = normalizeProvenance(cfg);
+  const finders = c.markers.map((r) => new RegExp(r.source, `${r.flags}g`));
   const out: LiveStateClaim[] = [];
   const lines = text.split("\n");
   for (let ln = 0; ln < lines.length; ln++) {
     const line = lines[ln]!;
+    let spans: (readonly [number, number])[] | undefined;
     const tokenizer = new RegExp(c.tokenPattern.source, c.tokenPattern.flags);
     for (const m of line.matchAll(tokenizer)) {
       const value = (m[1] ?? m[0]).trim();
@@ -89,17 +91,28 @@ export function findLiveStateClaims(
       const kind = c.kinds.find((k) => k.pattern.test(value));
       if (!kind) continue;
       const at = m.index ?? 0;
-      const window = line.slice(Math.max(0, at - c.windowChars), at + m[0].length + c.windowChars);
+      const lo = Math.max(0, at - c.windowChars);
+      const hi = at + m[0].length + c.windowChars;
+      spans ??= markerSpans(line, finders);
       out.push({
         kind: kind.kind,
         value,
         line: ln + 1,
         column: at + 1,
-        provenanced: c.markers.some((r) => r.test(window)),
+        provenanced: spans.some(([s, e]) => (e > s ? s < hi && e > lo : s >= lo && s <= hi)),
       });
     }
   }
   return out;
+}
+
+function markerSpans(line: string, finders: readonly RegExp[]): (readonly [number, number])[] {
+  const spans: (readonly [number, number])[] = [];
+  for (const f of finders) {
+    f.lastIndex = 0;
+    for (const m of line.matchAll(f)) spans.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  }
+  return spans;
 }
 
 export function assessProvenance(

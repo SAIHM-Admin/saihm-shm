@@ -1,9 +1,13 @@
 export {
   PAID_SUBSCRIPTION_TIERS,
   isPaidSubscriptionTier,
+  SAIHM_TIER_NAME,
+  isSaihmAccountTier,
   checkEntitlement,
   EntitlementError,
   DEFAULT_ENTITLEMENT_TIMEOUT_MS,
+  DEFAULT_ENTITLEMENT_ATTEMPTS,
+  DEFAULT_ENTITLEMENT_RETRY_DELAY_MS,
   type SubscriptionSource,
   type Entitlement,
   type EntitlementRefusal,

@@ -1,0 +1,960 @@
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, unlinkSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { performance } from "node:perf_hooks";
+import { checkEntitlement, type CheckEntitlementOptions } from "../entitlement/entitlement.js";
+import { MarkdownDirPort } from "../adapter/markdown_dir_port.js";
+import type { Scope } from "../retrieval/scope.js";
+import type { LifecycleStamp } from "../retrieval/thread_lifecycle.js";
+import { LocalMiniLmEmbedder } from "../embed/local_minilm.js";
+import { chooseModelCacheDir } from "../embed/transformers_runtime.js";
+import type { Embedder, EmbedResult } from "../embed/types.js";
+import { HostHookAdapter, type HostIgnoredInput, type HostTurnRecord } from "../host/adapter.js";
+import { TranscriptCompactionCounter, type CompactCountOf } from "../host/compaction.js";
+import { routeHostHooks } from "../host/session_brief.js";
+import { sessionsUnder, type SessionAdmission } from "../host/sessions.js";
+import { PRODUCTION_PROFILE, productionSessionOptions } from "../profile/production.js";
+import { CrossEncoderReranker } from "../rerank/cross_encoder.js";
+import type { Reranker } from "../rerank/types.js";
+import { McpSaihmClient } from "../saihm_client/mcp_client.js";
+import { connectSaihmStdio, type SaihmStdioOptions } from "../saihm_client/stdio_connection.js";
+import { ServiceHandlers, type ServiceHealth, type ServiceOptions } from "../service/handlers.js";
+import { serveHttp, type HostHookHandler, type HttpService } from "../service/http.js";
+import { ResidentSession } from "../service/resident.js";
+import { openMemorySession, type MemorySession } from "../session/memory_session.js";
+import { EncryptedIndexStore } from "../store/encrypted_store.js";
+import { CONFIG_RESET, describePromptInEffect, promptRoomNote, promptSettingsInEffect, readConfigFile, type PromptInEffect, type ShmConfig } from "./config.js";
+import {
+  STORE_KEY_BYTES, claudeConfigDirProblem, claudeFolderProblem, claudeFolderUnresolved, claudeProjectDir, homePaths, nodeVersionProblem, packageRoot, packageVersion, pathFact, printable, printableLine, shellWord, shmHome, storeKeyProblem,
+} from "./home.js";
+import { probeService } from "./status.js";
+
+export interface SaihmConnectionExit {
+  readonly reason: string;
+  readonly expected: boolean;
+}
+
+export interface SaihmConnection {
+  callTool(name: string, args: Readonly<Record<string, unknown>>): Promise<unknown>;
+  close(): Promise<void>;
+  readonly exited?: Promise<SaihmConnectionExit>;
+  kill?(): void;
+}
+
+export interface ConnectOptions {
+  readonly signal?: AbortSignal;
+  readonly onSpawn?: (control: { kill(): void }) => void;
+}
+
+export interface OpenSessionOptions {
+  readonly signal?: AbortSignal;
+}
+
+export class BuildStoppedError extends Error {
+  constructor() {
+    super("the session build was stopped");
+    this.name = "BuildStoppedError";
+  }
+}
+
+export interface StartServiceOptions {
+  readonly socketPath: string;
+  readonly openSession: (conn: SaihmConnection, o?: OpenSessionOptions) => Promise<MemorySession>;
+  readonly hook?: HostHookHandler;
+  readonly hookFor?: (resident: ResidentSession) => HostHookHandler;
+  readonly hookInputs?: () => HookInputRecord;
+  readonly freshness?: () => string | number;
+  readonly warm?: (resident: ResidentSession) => Promise<unknown>;
+  readonly onWarm?: (event: WarmEvent) => void;
+  readonly warmNoticeMs?: number;
+  readonly signal?: AbortSignal;
+  readonly buildSignal?: AbortSignal;
+  readonly build?: string;
+  readonly service?: ServiceOptions;
+  readonly entitlement?: CheckEntitlementOptions;
+  readonly stopGraceMs?: number;
+  readonly onStopGrace?: (graceMs: number, ended: number | undefined, failure?: StopGraceFailure) => void;
+  readonly graceTimer?: GraceTimer;
+}
+
+export interface StopGraceFailure {
+  readonly error: unknown;
+}
+
+export type GraceTimer = (fire: () => void, ms: number) => () => void;
+
+const unrefTimer: GraceTimer = (fire, ms) => {
+  const t = setTimeout(fire, ms);
+  t.unref();
+  return () => clearTimeout(t);
+};
+
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+function graceOf(ms: number | undefined): number | undefined {
+  return typeof ms === "number" && ms >= 0 ? Math.min(ms, MAX_TIMER_MS) : undefined;
+}
+
+function connectionCount(server: HttpService["server"]): Promise<number | undefined> {
+  return new Promise((resolve) => {
+    try {
+      server.getConnections((err, n) => resolve(err === null && Number.isSafeInteger(n) && n >= 0 ? n : undefined));
+    } catch {
+      resolve(undefined);
+    }
+  });
+}
+
+export type WarmEvent =
+  | { readonly kind: "slow"; readonly ms: number }
+  | { readonly kind: "failed"; readonly reason: string };
+
+export const WARM_NOTICE_MS = 10_000;
+
+export class StartAbortedError extends Error {
+  constructor() {
+    super("the start was stopped");
+    this.name = "StartAbortedError";
+  }
+}
+
+export interface HookInputRecord {
+  readonly inputs: number;
+  readonly byOutcome: Readonly<Record<string, Readonly<Record<string, number>>>>;
+  readonly last?: { readonly at: string; readonly eventName: string; readonly outcome: string; readonly reason?: string };
+}
+
+export class HookInputTally {
+  private inputs = 0;
+  private readonly by = new Map<string, Map<string, number>>();
+  private last: HookInputRecord["last"];
+
+  constructor(private readonly now: () => number = Date.now) {}
+
+  add(r: Pick<HostTurnRecord, "eventName" | "outcome" | "reason"> | HostIgnoredInput): void {
+    this.inputs += 1;
+    const reason = r.reason ?? "-";
+    const per = this.by.get(r.outcome) ?? new Map<string, number>();
+    per.set(reason, (per.get(reason) ?? 0) + 1);
+    this.by.set(r.outcome, per);
+    this.last = { at: new Date(this.now()).toISOString(), eventName: r.eventName, outcome: r.outcome, ...(r.reason !== undefined ? { reason: r.reason } : {}) };
+  }
+
+  snapshot(): HookInputRecord {
+    const byOutcome = Object.fromEntries([...this.by].map(([o, per]) => [o, Object.fromEntries(per)]));
+    return { inputs: this.inputs, byOutcome, ...(this.last !== undefined ? { last: this.last } : {}) };
+  }
+}
+
+export type TieredHealth = ServiceHealth & { readonly tier: string; readonly hookInputs?: HookInputRecord };
+
+export interface RunningService {
+  readonly socketPath: string;
+  readonly tier: string;
+  health(): TieredHealth;
+  close(): Promise<void>;
+  endConnections(): void;
+}
+
+class TierReportingHandlers extends ServiceHandlers {
+  constructor(
+    resident: ResidentSession,
+    opts: ServiceOptions,
+    private readonly tier: string,
+    private readonly hookInputs?: () => HookInputRecord,
+  ) {
+    super(resident, opts);
+  }
+
+  override health(): TieredHealth {
+    return { ...super.health(), tier: this.tier, ...(this.hookInputs !== undefined ? { hookInputs: this.hookInputs() } : {}) };
+  }
+}
+
+async function closeAll(steps: readonly (() => Promise<void>)[]): Promise<void> {
+  let failed = false;
+  let first: unknown;
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (e) {
+      if (!failed) {
+        failed = true;
+        first = e;
+      }
+    }
+  }
+  if (failed) throw first;
+}
+
+export async function startService(conn: SaihmConnection, opts: StartServiceOptions): Promise<RunningService> {
+  let resident: ResidentSession | undefined;
+  try {
+    const client = new McpSaihmClient({ endpoint: "shm-serve", tenantId: "local", callTool: (name, args) => conn.callTool(name, args) });
+    const entitlement = await checkEntitlement(client, opts.entitlement ?? {});
+    const buildSignal = opts.buildSignal;
+    const r = new ResidentSession({
+      open: () => (buildSignal !== undefined ? opts.openSession(conn, { signal: buildSignal }) : opts.openSession(conn)),
+      ...(opts.freshness !== undefined ? { freshness: opts.freshness } : {}),
+      ...(opts.build !== undefined ? { build: opts.build } : {}),
+    });
+    resident = r;
+    await r.start();
+    if (opts.signal?.aborted === true) throw new StartAbortedError();
+    if (opts.warm !== undefined) await warmUp(opts.warm, r, opts);
+    const hook = opts.hookFor !== undefined ? opts.hookFor(r) : opts.hook;
+    const handlers = new TierReportingHandlers(r, opts.service ?? {}, entitlement.tier, opts.hookInputs);
+    const http = await serveHttp(handlers, { socketPath: opts.socketPath, ...(hook !== undefined ? { hook } : {}) });
+    const endConnections = (): void => http.endConnections();
+    const grace = graceOf(opts.stopGraceMs);
+    const endAfterGrace = async (ms: number): Promise<void> => {
+      const before = connectionCount(http.server);
+      let failure: StopGraceFailure | undefined;
+      try {
+        endConnections();
+      } catch (e) {
+        failure = { error: e };
+      }
+      const after = connectionCount(http.server);
+      const [b, a] = await Promise.all([before, after]);
+      try {
+        opts.onStopGrace?.(ms, b !== undefined && a !== undefined && b >= a ? b - a : undefined, failure);
+      } catch {
+      }
+    };
+    const closeListener = async (): Promise<void> => {
+      const closed = http.close();
+      if (grace === undefined) return closed;
+      let told: Promise<void> | undefined;
+      const cancel = (opts.graceTimer ?? unrefTimer)(() => {
+        told ??= endAfterGrace(grace);
+      }, grace);
+      try {
+        await closed;
+      } finally {
+        cancel();
+      }
+      await told;
+    };
+    let closing: Promise<void> | undefined;
+    return {
+      socketPath: opts.socketPath,
+      tier: entitlement.tier,
+      health: () => handlers.health(),
+      close: () => (closing ??= closeAll([closeListener, () => r.close(), () => conn.close()])),
+      endConnections,
+    };
+  } catch (e) {
+    const opened = resident;
+    await closeAll([...(opened !== undefined ? [() => opened.close()] : []), () => conn.close()]).catch(() => undefined);
+    throw e;
+  }
+}
+
+async function warmUp(
+  warm: (resident: ResidentSession) => Promise<unknown>,
+  r: ResidentSession,
+  opts: Pick<StartServiceOptions, "onWarm" | "warmNoticeMs" | "signal">,
+): Promise<void> {
+  let done = false;
+  const report = (e: WarmEvent): void => {
+    if (done) return;
+    try {
+      opts.onWarm?.(e);
+    } catch {
+    }
+  };
+  const signal = opts.signal;
+  const t0 = performance.now();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
+  try {
+    await new Promise<void>((resolve, reject) => {
+      if (signal?.aborted === true) {
+        reject(new StartAbortedError());
+        return;
+      }
+      onAbort = () => reject(new StartAbortedError());
+      signal?.addEventListener("abort", onAbort, { once: true });
+      timer = setTimeout(() => report({ kind: "slow", ms: Math.round(performance.now() - t0) }), opts.warmNoticeMs ?? WARM_NOTICE_MS);
+      Promise.resolve()
+        .then(() => warm(r))
+        .then(
+          () => resolve(),
+          (e: unknown) => {
+            report({ kind: "failed", reason: e instanceof Error ? e.message : String(e) });
+            resolve();
+          },
+        );
+    });
+  } finally {
+    done = true;
+    if (timer !== undefined) clearTimeout(timer);
+    if (onAbort !== undefined) signal?.removeEventListener("abort", onAbort);
+  }
+}
+
+export function transcriptDirOf(claudeDir: string, projectReal: string): string {
+  return claudeProjectDir(claudeDir, projectReal);
+}
+
+export const GUIDANCE_MAX_ITEMS = 2;
+
+export function guidanceScope(port: { stampOf(cellId: string): LifecycleStamp; typeOf(cellId: string): string | undefined }): Scope {
+  return { name: "standing-guidance", admits: (id) => port.stampOf(id).kind === "directive" || port.typeOf(id) === "feedback" };
+}
+
+export const NOTES_EXCLUDE: readonly string[] = ["MEMORY.md"];
+
+const WARM_QUERY = "warm the ranking models";
+
+export function notesFreshness(dir: string, exclude: readonly string[] = NOTES_EXCLUDE): string {
+  return new MarkdownDirPort({ dir, exclude }).freshness();
+}
+
+export const FRESHNESS_REUSE_MS = 2000;
+
+export function reuseFor<T>(read: () => T, ms: number, now: () => number = () => performance.now()): () => T {
+  const span = Number.isFinite(ms) && ms > 0 ? ms : 0;
+  let at = Number.NEGATIVE_INFINITY;
+  let last: T | undefined;
+  return () => {
+    const t = now();
+    if (t >= at && t - at < span) return last as T;
+    const value = read();
+    at = t;
+    last = value;
+    return value;
+  };
+}
+
+export const SAIHM_ENV_REMOVED: readonly string[] = Object.freeze(["SAIHM_EVENTS", "SAIHM_RECALL_CACHE_PATH"]);
+
+export function saihmClientEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base };
+  for (const name of SAIHM_ENV_REMOVED) delete env[name];
+  env["SAIHM_RECALL_CACHE"] = "0";
+  return env;
+}
+
+export function stoppableEmbedder(inner: Embedder, signal: AbortSignal): Embedder {
+  return {
+    get modelId(): string {
+      return inner.modelId;
+    },
+    get dim(): number {
+      return inner.dim;
+    },
+    async embed(texts: readonly string[]): Promise<EmbedResult> {
+      if (signal.aborted) throw new BuildStoppedError();
+      if (texts.length === 0) return inner.embed(texts);
+      let onAbort: (() => void) | undefined;
+      const stopped = new Promise<never>((_resolve, reject) => {
+        onAbort = () => reject(new BuildStoppedError());
+        signal.addEventListener("abort", onAbort, { once: true });
+      });
+      stopped.catch(() => undefined);
+      try {
+        const vectors: Float32Array[] = [];
+        let modelId = inner.modelId;
+        let dim = inner.dim;
+        for (const text of texts) {
+          await new Promise<void>((r) => setImmediate(r));
+          if (signal.aborted) throw new BuildStoppedError();
+          const one = await Promise.race([inner.embed([text]), stopped]);
+          const v = one.vectors[0];
+          if (one.vectors.length !== 1 || v === undefined) throw new Error(`the embedder returned ${one.vectors.length} vectors for one text (fail-closed)`);
+          vectors.push(v);
+          modelId = one.modelId;
+          dim = one.dim;
+        }
+        return { vectors, modelId, dim };
+      } finally {
+        if (onAbort !== undefined) signal.removeEventListener("abort", onAbort);
+      }
+    },
+  };
+}
+
+export interface ServeWiringInput {
+  readonly config: ShmConfig;
+  readonly home: string;
+  readonly key: Uint8Array;
+  readonly clientVersion: string;
+  readonly freshnessReuseMs?: number;
+  readonly embedder?: Embedder;
+  readonly reranker?: Reranker;
+  readonly saihmEnv?: NodeJS.ProcessEnv;
+  readonly saihmTimeouts?: Pick<SaihmStdioOptions, "timeoutMs" | "startTimeoutMs" | "closeGraceMs">;
+}
+
+export interface ServeWiring {
+  readonly connect: (o?: ConnectOptions) => Promise<SaihmConnection>;
+  readonly openSession: (conn: SaihmConnection, o?: OpenSessionOptions) => Promise<MemorySession>;
+  readonly hookFor: (resident: ResidentSession) => HostHookHandler;
+  readonly hookInputs?: () => HookInputRecord;
+  readonly transcriptDirs: readonly string[];
+  readonly compactCountOf: CompactCountOf;
+  readonly freshness: () => string;
+  readonly warm: (resident: ResidentSession) => Promise<unknown>;
+  readonly service: ServiceOptions;
+  readonly guidance: boolean;
+  readonly prompt: PromptInEffect;
+}
+
+export function serveWiring(w: ServeWiringInput): ServeWiring {
+  const notes = w.config.notes;
+  if (notes === null) throw new RangeError("serveWiring: the config names no notes folder");
+  const claudeDir = w.config.claudeConfigDir;
+  const port = new MarkdownDirPort({ dir: notes, exclude: NOTES_EXCLUDE });
+  const embedder = w.embedder ?? new LocalMiniLmEmbedder();
+  const reranker = w.reranker ?? new CrossEncoderReranker();
+  const key = Buffer.from(w.key);
+  const indexDir = join(w.home, "index");
+  const transcriptDirs = w.config.projects.map((p) => transcriptDirOf(claudeDir, p));
+  const admitters = transcriptDirs.map((d) => sessionsUnder(d));
+  const admitSession: SessionAdmission = (event) => admitters.some((admit) => admit(event));
+  const counters = transcriptDirs.map((d) => new TranscriptCompactionCounter({ root: d }));
+  const compactCountOf: CompactCountOf = (transcriptPath, sessionId, agentId) => {
+    if (transcriptPath === undefined || sessionId === undefined) return undefined;
+    const i = admitters.findIndex((admit) => admit({ sessionId, transcriptPath }));
+    return i === -1 ? undefined : counters[i]!.count(transcriptPath, sessionId, agentId);
+  };
+  const guidance = w.config.guidance === true;
+  const prompt = promptSettingsInEffect(w.config.prompt);
+  const hookTally = new HookInputTally();
+  return {
+    transcriptDirs,
+    compactCountOf,
+    guidance,
+    prompt,
+    freshness: reuseFor(() => port.freshness(), w.freshnessReuseMs ?? FRESHNESS_REUSE_MS),
+    service: { guidanceScope: guidanceScope(port), relevanceFloor: PRODUCTION_PROFILE.relevanceFloor, preactBudget: { maxItems: GUIDANCE_MAX_ITEMS }, preact: guidance },
+    warm: async (resident) => {
+      await resident.use((session) => session.answerRetriever.select(WARM_QUERY, { maxK: 1 }));
+      await reranker.score(WARM_QUERY, [{ cellId: "warm-1", text: WARM_QUERY }, { cellId: "warm-2", text: "a second passage, so the model scores a pair" }]);
+    },
+    connect: (o) =>
+      connectSaihmStdio({
+        command: w.config.saihm.command,
+        args: w.config.saihm.args,
+        cwd: w.home,
+        clientVersion: w.clientVersion,
+        env: saihmClientEnv(w.saihmEnv ?? process.env),
+        ...(w.saihmTimeouts ?? {}),
+        ...(o?.signal !== undefined ? { signal: o.signal } : {}),
+        ...(o?.onSpawn !== undefined ? { onSpawn: o.onSpawn } : {}),
+      }),
+    openSession: async (conn, o) => {
+      const signal = o?.signal;
+      if (signal?.aborted === true) throw new BuildStoppedError();
+      return openMemorySession({
+        port,
+        entitlement: new McpSaihmClient({ endpoint: "shm-serve", tenantId: "local", callTool: (name, args) => conn.callTool(name, args) }),
+        embedder: signal !== undefined ? stoppableEmbedder(embedder, signal) : embedder,
+        store: new EncryptedIndexStore({ dir: indexDir, keyBytes: key }),
+        ...productionSessionOptions({ reranker }),
+        stampOf: port.stampOf,
+      });
+    },
+    hookFor: (resident) =>
+      routeHostHooks({
+        adapter: new HostHookAdapter({
+          admitSession,
+          compactCountOf,
+          assemble: (cue, budget, scope, channel) =>
+            resident.use((session) =>
+              session.proactiveInjector({ relevanceFloor: channel === "turn" ? prompt.relevanceFloor : PRODUCTION_PROFILE.relevanceFloor }).assemble(cue, budget, undefined, scope),
+            ),
+          wholeMemory: (cellId) => `read ${join(notes, port.fileOf(cellId) ?? `${cellId}.md`)}`,
+          turn: { enabled: prompt.enabled, maxItems: prompt.maxItems, maxBytes: prompt.maxBytes },
+          action: guidance ? { maxItems: GUIDANCE_MAX_ITEMS, scope: guidanceScope(port) } : { enabled: false },
+          onTurn: (r) => hookTally.add(r),
+          onIgnored: (r) => hookTally.add(r),
+        }),
+        sessionStart: {
+          handle: async () => {
+            hookTally.add({ eventName: "SessionStart", outcome: "ignored", reason: "session-start" });
+            return undefined;
+          },
+        },
+      }),
+    hookInputs: () => hookTally.snapshot(),
+  };
+}
+
+export function promptStartLine(p: PromptInEffect, notes?: string | null): string {
+  const room = promptRoomNote(p, notes);
+  return `shm serve: memories before each prompt: ${describePromptInEffect(p)}${room !== undefined ? `; ${room}` : ""} (config.json "prompt"; ${p.enabled ? "shm setup --prompt-max-items, --prompt-max-bytes, --prompt-floor or --no-prompt-memories changes it" : "shm setup --prompt-memories turns them on"})`;
+}
+
+export function readStoreKey(path: string, uid: number | undefined): { readonly key: Buffer } | { readonly problem: string } {
+  const before = storeKeyProblem(pathFact(path), uid);
+  if (before !== undefined) return { problem: before };
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (e) {
+    return { problem: `the store key could not be opened (${(e as NodeJS.ErrnoException).code ?? "error"})` };
+  }
+  try {
+    const st = fstatSync(fd);
+    const now = storeKeyProblem(st.isFile() ? { kind: "file", mode: st.mode, uid: st.uid, size: st.size } : { kind: "other" }, uid);
+    if (now !== undefined) return { problem: now };
+    const key = Buffer.alloc(STORE_KEY_BYTES);
+    let got = 0;
+    while (got < STORE_KEY_BYTES) {
+      const n = readSync(fd, key, got, STORE_KEY_BYTES - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    if (got !== STORE_KEY_BYTES) {
+      key.fill(0);
+      return { problem: "the store key changed while it was read" };
+    }
+    return { key };
+  } catch (e) {
+    return { problem: `the store key could not be read (${(e as NodeJS.ErrnoException).code ?? "error"})` };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+const MODEL_TEMP = /^.+\.tmp\.(\d{1,10})\.-?[0-9a-z]{1,16}$/;
+const SWEEP_MAX_DEPTH = 8;
+export const SWEEP_MAX_ENTRIES = 10_000;
+export const SWEEP_MIN_AGE_MS = 60 * 60_000;
+
+export function processAlive(pid: number): boolean {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || pid > 0x7fffffff) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code !== "ESRCH";
+  }
+}
+
+export interface ModelTempSweep {
+  readonly removed: readonly string[];
+  readonly failed: readonly { readonly path: string; readonly code: string }[];
+  readonly skipped: readonly { readonly path: string; readonly code: string }[];
+  readonly capped: boolean;
+}
+
+export function sweepModelTemps(dir: string, alive: (pid: number) => boolean = processAlive, now: number = Date.now()): ModelTempSweep {
+  const removed: string[] = [];
+  const failed: { path: string; code: string }[] = [];
+  const skipped: { path: string; code: string }[] = [];
+  let capped = false;
+  let entries = 0;
+  const codeOf = (e: unknown): string => (e as NodeJS.ErrnoException).code ?? "error";
+  const walk = (d: string, depth: number): void => {
+    let names: string[];
+    try {
+      names = readdirSync(d);
+    } catch (e) {
+      if (codeOf(e) !== "ENOENT") skipped.push({ path: d, code: codeOf(e) });
+      return;
+    }
+    for (const name of names) {
+      if (++entries > SWEEP_MAX_ENTRIES) {
+        capped = true;
+        return;
+      }
+      const p = join(d, name);
+      let st;
+      try {
+        st = lstatSync(p);
+      } catch (e) {
+        if (codeOf(e) !== "ENOENT") skipped.push({ path: p, code: codeOf(e) });
+        continue;
+      }
+      if (st.isDirectory()) {
+        if (depth < SWEEP_MAX_DEPTH) walk(p, depth + 1);
+        if (capped) return;
+        continue;
+      }
+      const m = st.isFile() ? MODEL_TEMP.exec(name) : null;
+      if (m === null || alive(Number(m[1])) || !(now - st.mtimeMs >= SWEEP_MIN_AGE_MS)) continue;
+      try {
+        unlinkSync(p);
+        removed.push(p);
+      } catch (e) {
+        const code = codeOf(e);
+        if (code !== "ENOENT") failed.push({ path: p, code });
+      }
+    }
+  };
+  walk(dir, 1);
+  return { removed, failed, skipped, capped };
+}
+
+export async function shmModelCacheDir(xdgCacheHome: string | undefined, homeDir: string): Promise<string | undefined> {
+  const sentinel = `${join("/", "node_modules")}/`;
+  const chosen = await chooseModelCacheDir(sentinel, xdgCacheHome, homeDir, async () => true);
+  return typeof chosen === "string" && chosen !== sentinel ? chosen : undefined;
+}
+
+export const SERVE_USAGE =
+  "usage: shm serve   (runs the resident service on the unix socket in SHM's home; stop it with Ctrl-C: the first stop waits at most 10 s for open connections, then ends them and says so, and lets a first session still building finish its build first; a second press, 1 s or more after the first, forces the stop at once: it kills the SAIHM client and ends the open connections, and stops a session build in progress, keeping nothing half-built; a press 1 s or more after that ends the process at once, with no cleanup; started by npx or npm exec, signal its process group (Ctrl-C in its terminal) or its own process, not npm's: npm may not pass a signal on)";
+
+export const SERVE_NOT_CONFIGURED = "shm serve: SHM is not set up for this account yet (SHM's home holds no config.json), so the service cannot start; run shm setup; nothing was started";
+
+export interface ServeIo {
+  out(line: string): void;
+  err(line: string): void;
+}
+
+export interface ServeEnv {
+  readonly nodeVersion: string;
+  readonly homeDir: string;
+  readonly xdgDataHome?: string | undefined;
+  readonly xdgCacheHome?: string | undefined;
+  readonly claudeConfigDir?: string | undefined;
+  readonly uid?: number | undefined;
+}
+
+export interface ServeDeps {
+  readonly connect?: (o?: ConnectOptions) => Promise<SaihmConnection>;
+  readonly openSession?: (conn: SaihmConnection, o?: OpenSessionOptions) => Promise<MemorySession>;
+  readonly hook?: HostHookHandler;
+  readonly hookFor?: (resident: ResidentSession) => HostHookHandler;
+  readonly env?: ServeEnv;
+  readonly until?: () => Promise<void>;
+  readonly signals?: SignalSource;
+  readonly embedder?: Embedder;
+  readonly reranker?: Reranker;
+  readonly saihmEnv?: NodeJS.ProcessEnv;
+  readonly saihmTimeouts?: ServeWiringInput["saihmTimeouts"];
+  readonly outputGone?: Promise<OutputLoss>;
+  readonly stopGraceMs?: number;
+  readonly graceTimer?: GraceTimer;
+}
+
+export interface OutputLoss {
+  readonly stream: "stdout" | "stderr";
+  readonly code: string;
+}
+
+export function processServeEnv(vars: Readonly<Record<string, string | undefined>> = process.env): ServeEnv {
+  return {
+    nodeVersion: process.versions.node,
+    homeDir: homedir(),
+    xdgDataHome: vars["XDG_DATA_HOME"],
+    xdgCacheHome: vars["XDG_CACHE_HOME"],
+    claudeConfigDir: vars["CLAUDE_CONFIG_DIR"],
+    uid: typeof process.getuid === "function" ? process.getuid() : undefined,
+  };
+}
+
+const STOP_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
+
+export const STOP_REPEAT_MS = 1000;
+
+export const STOP_CONNECTIONS_GRACE_MS = 10_000;
+
+const spanOf = (ms: number): string => (ms >= 1000 && ms % 1000 === 0 ? `${ms / 1000} s` : `${ms} ms`);
+
+export interface SignalSource {
+  on(signal: NodeJS.Signals, listener: () => void): unknown;
+  off(signal: NodeJS.Signals, listener: () => void): unknown;
+}
+
+const shown = (s: string): string => printable(s);
+const said = (e: unknown): string => shown(e instanceof Error ? e.message : String(e));
+const reasonOf = (e: unknown): string => {
+  try {
+    return said(e);
+  } catch {
+    return "a value that cannot be shown";
+  }
+};
+
+function stopGraceLine(stopping: string, graceMs: number, ended: number | undefined, failure: StopGraceFailure | undefined): string {
+  const waited = `shm serve: ${stopping} waited ${spanOf(graceMs)} for open connections`;
+  if (failure !== undefined) {
+    const count = ended === undefined ? "how many it ended could not be read" : `it ended ${ended}`;
+    return `${waited}; ending them failed (${reasonOf(failure.error)}), ${count}; the stop goes on waiting for them`;
+  }
+  const count = ended === undefined ? "them (how many could not be read)" : `${ended} connection${ended === 1 ? "" : "s"}`;
+  return `${waited}, then ended ${count}, as a forced stop does`;
+}
+
+async function ownExit(conn: SaihmConnection, ms: number): Promise<SaihmConnectionExit | undefined> {
+  if (conn.exited === undefined) return undefined;
+  let t: ReturnType<typeof setTimeout> | undefined;
+  const x = await Promise.race([conn.exited, new Promise<undefined>((r) => (t = setTimeout(() => r(undefined), ms)))]);
+  if (t !== undefined) clearTimeout(t);
+  return x !== undefined && !x.expected ? x : undefined;
+}
+
+const NEVER = new Promise<never>(() => undefined);
+
+export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: ServeDeps = {}): Promise<number> {
+  const clean = (l: string): string => printableLine(l);
+  const io: ServeIo = { out: (l) => ioIn.out(clean(l)), err: (l) => ioIn.err(clean(l)) };
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h")) {
+    io.out(SERVE_USAGE);
+    return 0;
+  }
+  if (argv.length > 0) {
+    io.err("shm serve: takes no arguments");
+    io.err(SERVE_USAGE);
+    return 2;
+  }
+  const env = deps.env ?? processServeEnv();
+  const nodeProblem = nodeVersionProblem(env.nodeVersion);
+  if (nodeProblem !== undefined) {
+    io.err(`shm serve: ${nodeProblem}`);
+    return 1;
+  }
+  const claudeProblem = claudeConfigDirProblem(env.claudeConfigDir);
+  if (claudeProblem !== undefined) {
+    io.err(`shm serve: ${claudeProblem}; nothing was started`);
+    return 1;
+  }
+  const paths = homePaths(shmHome(env));
+  let socketPath: string;
+  let connect: (o?: ConnectOptions) => Promise<SaihmConnection>;
+  let clientCommand: string | undefined;
+  let transcripts: { readonly base: string; readonly dirs: readonly string[]; readonly guidance: boolean; readonly prompt: PromptInEffect; readonly notes: string | null } | undefined;
+  let openSession: (conn: SaihmConnection, o?: OpenSessionOptions) => Promise<MemorySession>;
+  let freshness: (() => string) | undefined;
+  let warm: ((resident: ResidentSession) => Promise<unknown>) | undefined;
+  let service: ServiceOptions | undefined;
+  let hookFor = deps.hookFor;
+  let hookInputs: (() => HookInputRecord) | undefined;
+  if (deps.connect !== undefined || deps.openSession !== undefined) {
+    if (deps.connect === undefined || deps.openSession === undefined) {
+      io.err("shm serve: a SAIHM connection and a session opener go together; only one was given; nothing was started");
+      return 1;
+    }
+    socketPath = paths.socket;
+    connect = deps.connect;
+    openSession = deps.openSession;
+    if ((await probeService(socketPath, 1000)).answering) {
+      io.err(`shm serve: a service already answers on ${shown(socketPath)}; stop it first; nothing was started`);
+      return 1;
+    }
+  } else {
+    const read = readConfigFile(paths.config, env.uid);
+    if (read.state === "absent") {
+      io.err(SERVE_NOT_CONFIGURED);
+      return 1;
+    }
+    if (read.state === "invalid") {
+      io.err(`shm serve: ${shown(paths.config)} cannot be used: ${shown(read.reason)}; ${read.remedy ?? CONFIG_RESET}; nothing was started`);
+      return 1;
+    }
+    const config = read.config;
+    if (config.notes === null) {
+      io.err(`shm serve: ${shown(paths.config)} names no notes folder, so there is nothing to serve; run shm setup --notes <dir>; nothing was started`);
+      return 1;
+    }
+    const notesFact = pathFact(config.notes, { follow: true });
+    if (notesFact.kind !== "dir") {
+      io.err(`shm serve: the notes folder ${shown(config.notes)} is not a directory (${notesFact.kind}); run shm setup --notes <dir>; nothing was started`);
+      return 1;
+    }
+    const unresolved = claudeFolderUnresolved(config.claudeConfigDir);
+    if (unresolved !== undefined) {
+      io.err(`shm serve: ${claudeFolderProblem(config.claudeConfigDir, unresolved, env.uid)} (config.json "claudeConfigDir"); nothing was started`);
+      return 1;
+    }
+    socketPath = config.socket;
+    if ((await probeService(socketPath, 1000)).answering) {
+      io.err(`shm serve: a service already answers on ${shown(socketPath)}; stop it first; nothing was started`);
+      return 1;
+    }
+    const key = readStoreKey(paths.key, env.uid);
+    if ("problem" in key) {
+      io.err(`shm serve: ${key.problem}; run shm setup; nothing was started`);
+      return 1;
+    }
+    const wiring = serveWiring({
+      config,
+      home: paths.home,
+      key: key.key,
+      clientVersion: packageVersion(packageRoot()),
+      ...(deps.embedder !== undefined ? { embedder: deps.embedder } : {}),
+      ...(deps.reranker !== undefined ? { reranker: deps.reranker } : {}),
+      ...(deps.saihmEnv !== undefined ? { saihmEnv: deps.saihmEnv } : {}),
+      ...(deps.saihmTimeouts !== undefined ? { saihmTimeouts: deps.saihmTimeouts } : {}),
+    });
+    key.key.fill(0);
+    connect = wiring.connect;
+    clientCommand = [config.saihm.command, ...config.saihm.args].map(shellWord).join(" ");
+    openSession = wiring.openSession;
+    freshness = wiring.freshness;
+    warm = wiring.warm;
+    service = wiring.service;
+    if (hookFor === undefined && deps.hook === undefined) {
+      hookFor = wiring.hookFor;
+      hookInputs = wiring.hookInputs;
+      transcripts = { base: join(config.claudeConfigDir, "projects"), dirs: wiring.transcriptDirs, guidance: wiring.guidance, prompt: wiring.prompt, notes: config.notes };
+    }
+    const cache = await shmModelCacheDir(env.xdgCacheHome, env.homeDir);
+    if (cache !== undefined) {
+      const swept = sweepModelTemps(cache);
+      if (swept.removed.length > 0) {
+        io.out(`shm serve: removed ${swept.removed.length} partial model download(s) from ${shown(cache)}, left by a process that has ended`);
+      }
+      for (const f of swept.failed) io.err(`shm serve: could not remove a partial model download left by a process that has ended: ${shown(f.path)} (${f.code})`);
+      if (swept.skipped.length > 0) {
+        const first = swept.skipped[0]!;
+        const more = swept.skipped.length > 1 ? ` and ${swept.skipped.length - 1} more` : "";
+        io.err(`shm serve: could not look for partial model downloads in ${shown(first.path)} (${first.code})${more}; any there were left in place`);
+      }
+      if (swept.capped) io.err(`shm serve: stopped looking for partial model downloads after ${SWEEP_MAX_ENTRIES} entries of ${shown(cache)}; any beyond them were left in place`);
+    }
+  }
+  const source: SignalSource = deps.signals ?? process;
+  const abort = new AbortController();
+  const build = new AbortController();
+  let signals = 0;
+  let firstStopAt = 0;
+  let forcedAt: number | undefined;
+  let stoppedBy = "a signal";
+  let stopping = `the stop by ${stoppedBy}`;
+  let finished = false;
+  let forceKill: (() => void) | undefined;
+  let endConnections: (() => void) | undefined;
+  let giveBack: ReturnType<typeof setTimeout> | undefined;
+  let released = false;
+  let stopNow!: () => void;
+  const stopRequested = new Promise<void>((r) => (stopNow = r));
+  const tell = (line: () => string): void => {
+    try {
+      io.err(line());
+    } catch {
+    }
+  };
+  const endNow = (): void => {
+    try {
+      endConnections?.();
+    } catch (e) {
+      tell(() => `shm serve: the forced stop could not end the open connections (${reasonOf(e)}); the stop goes on`);
+    }
+  };
+  const release = (): void => {
+    if (released) return;
+    released = true;
+    if (giveBack !== undefined) clearTimeout(giveBack);
+    for (const s of STOP_SIGNALS) source.off(s, onSignal);
+  };
+  function onSignal(): void {
+    signals += 1;
+    const at = performance.now();
+    if (signals === 1) {
+      firstStopAt = at;
+      abort.abort();
+      stopNow();
+      return;
+    }
+    if (at - firstStopAt < STOP_REPEAT_MS) return;
+    if (forcedAt !== undefined) return;
+    forcedAt = at;
+    build.abort();
+    try {
+      forceKill?.();
+    } catch (e) {
+      tell(() => `shm serve: the forced stop could not kill the SAIHM client (${reasonOf(e)}); the stop goes on`);
+    }
+    endNow();
+    giveBack = setTimeout(release, STOP_REPEAT_MS);
+    giveBack.unref();
+  }
+  for (const s of STOP_SIGNALS) source.on(s, onSignal);
+  void deps.outputGone?.then((loss) => {
+    if (finished || signals > 0) return;
+    const which = loss.stream === "stdout" ? "standard output" : "standard error";
+    stoppedBy = `the loss of its ${which} (${loss.code})`;
+    (loss.stream === "stdout" ? io.err : io.out)(`shm serve: its ${which} has no reader any more (${loss.code}); stopping, as on a stop signal`);
+    onSignal();
+  });
+  try {
+    const stoppedBeforeStart = (): number => {
+      io.out(`shm serve: stopped by ${stoppedBy} before the service started; nothing is running`);
+      return 0;
+    };
+    const ownMessage = clientCommand !== undefined ? `; the SAIHM client's own message went to its stderr, which SHM does not print (it may hold a credential): to read it, run ${shown(clientCommand)} in this terminal` : "";
+    let conn: SaihmConnection;
+    try {
+      conn = await connect({ signal: abort.signal, onSpawn: (c) => (forceKill = () => c.kill()) });
+    } catch (e) {
+      if (signals > 0) return stoppedBeforeStart();
+      io.err(`shm serve: the SAIHM connection could not be opened (${said(e)})${ownMessage}; nothing was started`);
+      return 1;
+    }
+    const opened = conn;
+    if (forceKill === undefined && opened.kill !== undefined) forceKill = () => opened.kill?.();
+    if (signals > 0) {
+      await opened.close().catch(() => undefined);
+      return stoppedBeforeStart();
+    }
+    let starting = true;
+    void stopRequested.then(() => (starting ? opened.close().catch(() => undefined) : undefined));
+    let svc: RunningService;
+    try {
+      svc = await startService(opened, {
+        socketPath,
+        openSession,
+        signal: abort.signal,
+        buildSignal: build.signal,
+        stopGraceMs: graceOf(deps.stopGraceMs) ?? STOP_CONNECTIONS_GRACE_MS,
+        onStopGrace: (ms, ended, failure) => tell(() => stopGraceLine(stopping, ms, ended, failure)),
+        ...(deps.graceTimer !== undefined ? { graceTimer: deps.graceTimer } : {}),
+        onWarm: (e) =>
+          e.kind === "slow"
+            ? io.out(`shm serve: still loading the ranking models after ${Math.round(e.ms / 1000)} s (a first run may download them); the socket listens once they load; a stop signal ends the wait`)
+            : io.err(`shm serve: the ranking models did not load (${shown(e.reason)}); serving anyway, and the next query that needs them tries again`),
+        ...(freshness !== undefined ? { freshness } : {}),
+        ...(warm !== undefined ? { warm } : {}),
+        ...(service !== undefined ? { service } : {}),
+        ...(hookFor !== undefined ? { hookFor } : deps.hook !== undefined ? { hook: deps.hook } : {}),
+        ...(hookInputs !== undefined ? { hookInputs } : {}),
+      });
+    } catch (e) {
+      if (signals > 0) return stoppedBeforeStart();
+      const exit = await ownExit(opened, 500);
+      io.err(`shm serve: the service did not start (${said(e)})${exit !== undefined ? `; ${shown(exit.reason)}${ownMessage}` : ""}`);
+      return 1;
+    } finally {
+      starting = false;
+    }
+    const started = svc;
+    endConnections = () => started.endConnections();
+    if (forcedAt !== undefined) endNow();
+    if (signals > 0) {
+      stopping = `the stop by ${stoppedBy} during the start`;
+      await svc.close().catch(() => undefined);
+      return stoppedBeforeStart();
+    }
+    io.out(`shm serve: serving on ${shown(socketPath)} (account tier ${shown(svc.tier)})`);
+    if (transcripts !== undefined) {
+      const present = transcripts.dirs.filter((d) => pathFact(d, { follow: true }).kind === "dir").length;
+      io.out(`shm serve: hook sessions admitted from ${transcripts.dirs.length} registered project(s); transcript folders present for ${present} of them under ${shown(transcripts.base)}`);
+      io.out(`shm serve: guidance before tool calls: ${transcripts.guidance ? "on" : "off"} (config.json "guidance"; shm setup --guidance or --no-guidance changes it)`);
+      io.out(promptStartLine(transcripts.prompt, transcripts.notes));
+    }
+    const ended = opened.exited?.then((x) => (x.expected ? NEVER : x)) ?? NEVER;
+    const until = deps.until !== undefined ? deps.until().then(() => "until" as const) : NEVER;
+    const why = await Promise.race([stopRequested.then(() => "signal" as const), until, ended]);
+    stopping = why === "signal" ? `the stop by ${stoppedBy}` : why === "until" ? "the stop its caller asked for" : "the stop after the SAIHM client ended";
+    try {
+      await svc.close();
+    } catch (e) {
+      io.err(`shm serve: stopping reported a fault (${said(e)})`);
+      return 1;
+    }
+    if (typeof why === "object") {
+      io.err(`shm serve: the SAIHM client ended (${shown(why.reason)}); the service stopped`);
+      return 1;
+    }
+    return 0;
+  } finally {
+    finished = true;
+    release();
+  }
+}

@@ -1,6 +1,6 @@
 export { openMemorySession, MemorySession } from "./session/index.js";
 export {
-  PAID_SUBSCRIPTION_TIERS, isPaidSubscriptionTier, checkEntitlement, EntitlementError, DEFAULT_ENTITLEMENT_TIMEOUT_MS,
+  PAID_SUBSCRIPTION_TIERS, isPaidSubscriptionTier, SAIHM_TIER_NAME, isSaihmAccountTier, checkEntitlement, EntitlementError, DEFAULT_ENTITLEMENT_TIMEOUT_MS, DEFAULT_ENTITLEMENT_ATTEMPTS, DEFAULT_ENTITLEMENT_RETRY_DELAY_MS,
   type SubscriptionSource, type Entitlement, type EntitlementRefusal, type CheckEntitlementOptions,
 } from "./entitlement/index.js";
 export type {
@@ -9,6 +9,7 @@ export type {
   RerankStats,
   ThreadStats,
   StandingSessionStore,
+  VersionStats,
 } from "./session/index.js";
 
 export {
@@ -19,6 +20,7 @@ export type { ProductionProfile } from "./profile/index.js";
 export {
   MarkdownDirPort,
   federatedStampOf,
+  federatedTypeOf,
   parseFrontmatter,
   stampFromDocument,
   describeDocument,
@@ -32,6 +34,7 @@ export type {
   DocumentDescription,
   StampSource,
   StampedSource,
+  TypedSource,
 } from "./adapter/index.js";
 
 export { LocalMiniLmEmbedder, RemoteHttpEmbedder } from "./embed/index.js";
@@ -367,11 +370,11 @@ export type { BodyWindowSource, LeverStack, LeverStackDeps } from "./tuning/inde
 export { checkNumbers, renderDrift, fingerprintSources, sourceFilesUnder, compareBuild } from "./provenance/index.js";
 export type { NumberClaim, NumberVerdict, DriftReport, BuildMismatch } from "./provenance/index.js";
 
-export { ResidentSession, ServiceHandlers, ServiceError, serveHttp, renderInjectionText, LatencyRecorder, evaluateServiceLevel, evaluateTierLevel, SERVICE_TIERS } from "./service/index.js";
+export { ResidentSession, ServiceHandlers, ServiceError, serveHttp, renderInjectionText, RECALL_TEXT_MAX_K, RECALL_TEXT_MAX_CHARS, LatencyRecorder, evaluateServiceLevel, evaluateTierLevel, SERVICE_TIERS } from "./service/index.js";
 export type { ResidentConfig, ResidentHealth, ServiceOptions, ServiceHealth, RecallRequest, RecallResponse, RecallHit, PreactRequest, PreactResponse, ThreadsResponse, HttpServiceOptions, HttpService, ServiceLevel, LatencyStats, ServiceLevelVerdict, TierLevelVerdict } from "./service/index.js";
 
 export { HostHookAdapter, runHostHook, TranscriptCompactionCounter, parseHostEvent, forwardableEvent, sanitizeHostReply, serializeHostReply, hostReply, sessionsUnder, ALL_SESSIONS } from "./host/index.js";
-export type { HostHookAdapterOptions, HostTurnRecord, HostRankedMemory, HostTurnOutcome, HostChannel, HostEvent, HostEventName, HostHookReply, HostHookClientOptions, HostHookClientOutcome, HostHookTarget, TranscriptCompactionOptions, CompactCountOf, SessionAdmission } from "./host/index.js";
+export type { HostHookAdapterOptions, HostTurnRecord, HostIgnoredInput, HostFlushRecord, HostRankedMemory, HostTurnOutcome, HostChannel, HostEvent, HostEventName, HostHookReply, HostHookClientOptions, HostHookClientOutcome, HostHookTarget, TranscriptCompactionOptions, CompactCountOf, SessionAdmission } from "./host/index.js";
 
 export { assembleHistory, epochsFromHits, renderHistoryReport } from "./history/index.js";
 export type { HistoryHit, HistoryView, HistoryChange, HistoryReport, HistoryVerdict, ViewReason, KnowableAt, AssembleHistoryInput } from "./history/index.js";

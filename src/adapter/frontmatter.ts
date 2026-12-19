@@ -91,12 +91,28 @@ export interface DocumentDescription {
   readonly stamp: LifecycleStamp;
   readonly body: string;
   readonly epoch?: number;
+  readonly docType?: string;
+}
+
+function docTypeOf(keys: ReadonlyMap<string, string>): string | undefined {
+  const raw = keys.get("type")?.trim();
+  if (raw === undefined) return undefined;
+  const unquoted = /^(["'])(.*)\1$/.exec(raw)?.[2] ?? raw;
+  const t = unquoted.trim().toLowerCase();
+  return t === "" ? undefined : t;
 }
 
 export function describeDocument(text: string, maxChars = 120): DocumentDescription {
   const parsed = parseFrontmatter(text);
   const epoch = epochFromFrontmatter(parsed.keys);
-  return { label: labelOfParsed(parsed, maxChars), stamp: stampOfParsed(parsed), body: parsed.body, ...(epoch !== undefined ? { epoch } : {}) };
+  const docType = docTypeOf(parsed.keys);
+  return {
+    label: labelOfParsed(parsed, maxChars),
+    stamp: stampOfParsed(parsed),
+    body: parsed.body,
+    ...(epoch !== undefined ? { epoch } : {}),
+    ...(docType !== undefined ? { docType } : {}),
+  };
 }
 
 export function truncateCodePoints(s: string, maxChars: number): string {

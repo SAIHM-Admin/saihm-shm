@@ -1,8 +1,8 @@
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { chmod, readFile, rename, stat } from "node:fs/promises";
-import { writeFileAtomic } from "../store/atomic_write.js";
+import { chmod, readdir, readFile, rename, stat } from "node:fs/promises";
+import { removeStaleTempsIn, writeFileAtomic } from "../store/atomic_write.js";
 import { assertStateDir, ensureStateDir } from "../store/state_dir.js";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { StandingAnswerStore, type StandingAnswer } from "./standing_answers.js";
 
 const MAGIC = Buffer.from("SHMS", "ascii");
@@ -73,6 +73,8 @@ export class EncryptedStandingStore {
   private loadPromise: Promise<StandingLoadResult> | undefined;
   private quarantinePending = false;
   private writeChain: Promise<void> = Promise.resolve();
+  private orphansRemoved = 0;
+  private orphanFailures = 0;
 
   constructor(cfg: EncryptedStandingStoreConfig) {
     this.dir = cfg.dir;
@@ -250,10 +252,26 @@ export class EncryptedStandingStore {
       const lenBuf = Buffer.alloc(4);
       lenBuf.writeUInt32LE(headerBytes.length, 0);
       await this.atomicWrite(this.filePath, Buffer.concat([MAGIC, lenBuf, headerBytes, iv, c.getAuthTag(), ct]));
+      await this.sweepOrphanTemps();
     };
 
     this.writeChain = this.writeChain.then(run, run);
     await this.writeChain;
+  }
+
+  private async sweepOrphanTemps(): Promise<void> {
+    try {
+      const names = await readdir(this.dir);
+      const r = await removeStaleTempsIn(this.dir, names, (target) => target === basename(this.filePath));
+      this.orphansRemoved += r.removed;
+      this.orphanFailures += r.failed;
+    } catch {
+      this.orphanFailures++;
+    }
+  }
+
+  get orphanTempSweep(): { readonly removed: number; readonly failures: number } {
+    return { removed: this.orphansRemoved, failures: this.orphanFailures };
   }
 
   private async getKey(): Promise<Buffer> {

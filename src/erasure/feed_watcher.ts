@@ -1,5 +1,5 @@
 import { watch, type FSWatcher } from "node:fs";
-import { createHash } from "node:crypto";
+import { createHash, type Hash } from "node:crypto";
 import { open, readFile, stat, type FileHandle } from "node:fs/promises";
 import { writeFileAtomic } from "../store/atomic_write.js";
 import { assertStateDir, ensureStateDir } from "../store/state_dir.js";
@@ -9,6 +9,7 @@ export const FEED_VERSION = 1 as const;
 export const FEED_FILENAME = "erasures.ndjson";
 export const FEED_MAX_LINE_BYTES = 1024;
 export const DEFAULT_FEED_POLL_MS = 1000;
+export const PREFIX_RECHECK_MS = 60_000;
 
 export const HEX64 = /^[0-9a-f]{64}$/;
 export const ISO_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
@@ -97,6 +98,7 @@ export interface FeedCursor {
   readonly offset: number;
   readonly ino: number | null;
   readonly head?: FeedHead;
+  readonly prefix?: FeedHead;
 }
 
 export interface FeedHead {
@@ -120,6 +122,9 @@ export async function feedHeadMatches(fh: FileHandle, head: FeedHead): Promise<b
 
 const isFeedHead = (h: unknown): h is FeedHead =>
   typeof h === "object" && h !== null && Number.isInteger((h as FeedHead).len) && (h as FeedHead).len > 0 && (h as FeedHead).len <= FEED_MAX_LINE_BYTES + 1 &&
+  typeof (h as FeedHead).sha256 === "string" && HEX64.test((h as FeedHead).sha256);
+const isFeedPrefix = (h: unknown): h is FeedHead =>
+  typeof h === "object" && h !== null && Number.isSafeInteger((h as FeedHead).len) && (h as FeedHead).len > 0 &&
   typeof (h as FeedHead).sha256 === "string" && HEX64.test((h as FeedHead).sha256);
 
 export interface FeedCursorStore {
@@ -154,7 +159,13 @@ export class FileFeedCursorStore implements FeedCursorStore {
     try {
       const o = JSON.parse(text) as { offset?: unknown; ino?: unknown; head?: unknown };
       if (Number.isInteger(o.offset) && (o.offset as number) >= 0 && (o.ino === null || Number.isInteger(o.ino))) {
-        return { offset: o.offset as number, ino: o.ino as number | null, ...(isFeedHead(o.head) ? { head: { len: o.head.len, sha256: o.head.sha256 } } : {}) };
+        const pf = (o as { prefix?: unknown }).prefix;
+        return {
+          offset: o.offset as number,
+          ino: o.ino as number | null,
+          ...(isFeedHead(o.head) ? { head: { len: o.head.len, sha256: o.head.sha256 } } : {}),
+          ...(isFeedPrefix(pf) && pf.len === o.offset ? { prefix: { len: pf.len, sha256: pf.sha256 } } : {}),
+        };
       }
     } catch {
     }
@@ -210,6 +221,9 @@ export interface FeedWatcherStatus {
   readonly predecessorLost: number;
   readonly predecessorPartial: number;
   readonly inodeReused: number;
+  readonly rewrites: number;
+  readonly prefixUnverified: number;
+  readonly prefixHashes: number;
   readonly runs: number;
 }
 
@@ -223,7 +237,9 @@ export class FeedWatcher {
   private chain: Promise<unknown> = Promise.resolve();
   private queued = false;
   private present = false;
-  private readonly counters = { consumed: 0, complete: 0, incomplete: 0, malformed: 0, foreign: 0, replays: 0, predecessorDrained: 0, predecessorLost: 0, predecessorPartial: 0, inodeReused: 0, runs: 0 };
+  private readonly counters = { consumed: 0, complete: 0, incomplete: 0, malformed: 0, foreign: 0, replays: 0, predecessorDrained: 0, predecessorLost: 0, predecessorPartial: 0, inodeReused: 0, rewrites: 0, prefixUnverified: 0, prefixHashes: 0, runs: 0 };
+  private running: { readonly ino: number; readonly len: number; readonly hash: Hash } | undefined;
+  private verified: { readonly ino: number; readonly len: number; readonly size: number; readonly mtimeMs: number; readonly ctimeMs: number; readonly atMs: number } | undefined;
   private readonly pollMs: number;
   private readonly onError: (err: unknown) => void;
   private readonly now: () => number;
@@ -380,8 +396,19 @@ export class FeedWatcher {
     } else if (this.cursor.ino !== null && st.ino !== this.cursor.ino) {
       drained = await this.drainPredecessor(this.cursor.ino);
     }
-    if (reused || (this.cursor.ino !== null && st.ino !== this.cursor.ino) || st.size < this.cursor.offset) {
+    let rewritten = false;
+    if (!reused && this.cursor.ino !== null && st.ino === this.cursor.ino && this.cursor.offset > 0) {
+      const verdict = st.size < this.cursor.offset ? "changed" : this.unchangedSince(st) ? "same" : await this.checkPrefix(this.cfg.path, st.ino, this.cursor.offset, st);
+      if (verdict !== "same") {
+        rewritten = true;
+        if (verdict === "unverified") this.counters.prefixUnverified++;
+        else this.counters.rewrites++;
+      }
+    }
+    if (reused || (this.cursor.ino !== null && st.ino !== this.cursor.ino) || rewritten) {
       this.cursor = { offset: 0, ino: st.ino };
+      this.running = undefined;
+      this.verified = undefined;
       this.counters.replays++;
     }
     const n = st.size > this.cursor.offset ? await this.consumeFrom(this.cfg.path, st.ino, this.cursor.offset, st.size, false) : 0;
@@ -405,8 +432,61 @@ export class FeedWatcher {
       return 0;
     }
     if (!whileAbsent) this.counters.predecessorDrained++;
-    if (st.size <= this.cursor.offset) return 0;
-    return this.consumeFrom(pred, ino, this.cursor.offset, st.size, !whileAbsent);
+    let from = this.cursor.offset;
+    if (from > 0) {
+      const verdict = st.size < from ? "changed" : await this.checkPrefix(pred, ino, from, undefined);
+      if (verdict !== "same") {
+        if (verdict === "unverified") this.counters.prefixUnverified++;
+        else this.counters.rewrites++;
+        this.counters.replays++;
+        this.running = undefined;
+        this.verified = undefined;
+        from = 0;
+      }
+    }
+    if (st.size <= from) return 0;
+    return this.consumeFrom(pred, ino, from, st.size, !whileAbsent);
+  }
+
+  private unchangedSince(st: { readonly ino: number; readonly size: number; readonly mtimeMs: number; readonly ctimeMs: number }): boolean {
+    const v = this.verified;
+    const r = this.running;
+    return v !== undefined && r !== undefined && v.ino === st.ino && r.ino === st.ino && v.len === this.cursor.offset && r.len === this.cursor.offset && v.size === st.size && v.mtimeMs === st.mtimeMs && v.ctimeMs === st.ctimeMs && this.now() - v.atMs < PREFIX_RECHECK_MS;
+  }
+
+  private async checkPrefix(path: string, ino: number, len: number, st: { readonly size: number; readonly mtimeMs: number; readonly ctimeMs: number } | undefined): Promise<"same" | "changed" | "unverified"> {
+    const p = this.cursor.prefix;
+    if (p === undefined || p.len !== len) return "unverified";
+    this.counters.prefixHashes++;
+    const h = await this.hashPrefix(path, ino, len);
+    if (h === undefined || h.copy().digest("hex") !== p.sha256) return "changed";
+    this.running = { ino, len, hash: h };
+    this.verified = st === undefined ? undefined : { ino, len, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs, atMs: this.now() };
+    return "same";
+  }
+
+  private async hashPrefix(path: string, ino: number, len: number): Promise<Hash | undefined> {
+    let fh;
+    try {
+      fh = await open(path, "r");
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+      throw e;
+    }
+    try {
+      if ((await fh.stat()).ino !== ino) return undefined;
+      const h = createHash("sha256");
+      const buf = Buffer.alloc(64 * 1024);
+      for (let pos = 0; pos < len; ) {
+        const { bytesRead } = await fh.read(buf, 0, Math.min(buf.length, len - pos), pos);
+        if (bytesRead === 0) return undefined;
+        h.update(buf.subarray(0, bytesRead));
+        pos += bytesRead;
+      }
+      return h;
+    } finally {
+      await fh.close();
+    }
   }
 
   private async headMatches(path: string, ino: number, head: FeedHead): Promise<boolean> {
@@ -453,8 +533,15 @@ export class FeedWatcher {
       if (v.ok) batch.push({ line: v.line, lagMs: Math.max(0, now - v.line.atMs) });
       else faults.push({ outcome: v.outcome, reason: v.reason });
     }
+    const prior = from === 0 ? createHash("sha256") : this.running !== undefined && this.running.ino === ino && this.running.len === from ? this.running.hash : undefined;
     if (batch.length > 0) await this.sink.consume(batch);
-    this.cursor = { offset: from + consumedBytes, ino, ...(head !== undefined ? { head } : {}) };
+    let prefix: FeedHead | undefined;
+    if (prior !== undefined) {
+      prior.update(buf.subarray(0, consumedBytes));
+      this.running = { ino, len: from + consumedBytes, hash: prior };
+      prefix = { len: from + consumedBytes, sha256: prior.copy().digest("hex") };
+    } else this.running = undefined;
+    this.cursor = { offset: from + consumedBytes, ino, ...(head !== undefined ? { head } : {}), ...(prefix !== undefined ? { prefix } : {}) };
     this.counters.consumed += batch.length;
     for (const b of batch) {
       if (b.line.complete) this.counters.complete++;

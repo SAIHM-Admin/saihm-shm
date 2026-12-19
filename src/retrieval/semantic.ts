@@ -134,6 +134,7 @@ export class SemanticRetriever {
   private readonly idfByToken?: Map<string, number>;
   private readonly termSelection: number;
   private readonly idfUnseen: number = 0;
+  private nextId: number;
 
   private constructor(
     private readonly byId: Map<number, Row>,
@@ -146,6 +147,9 @@ export class SemanticRetriever {
     name: string,
   ) {
     this.name = name;
+    let maxId = -1;
+    for (const id of byId.keys()) if (id > maxId) maxId = id;
+    this.nextId = maxId + 1;
     const sel = cfg.lexicalTermSelection;
     this.termSelection = Number.isFinite(sel) && (sel as number) > 0 && (sel as number) < 1 ? (sel as number) : 0;
     if (cfg.lexicalScoring === "idf" || this.termSelection > 0) {
@@ -297,6 +301,10 @@ export class SemanticRetriever {
 
   forget(cellId: string): boolean {
     this.withheld.delete(cellId);
+    this.reconcileWithheld.delete(cellId);
+    this.suppressed.delete(cellId);
+    this.listingWithheld.delete(cellId);
+    this.unconfirmed.delete(cellId);
     let found = false;
     for (const [id, row] of this.byId) {
       if (row.cellId === cellId) {
@@ -306,6 +314,32 @@ export class SemanticRetriever {
       }
     }
     return found;
+  }
+
+  withdraw(cellId: string): boolean {
+    let found = false;
+    for (const [id, row] of this.byId) {
+      if (row.cellId === cellId) {
+        this.store.remove(id);
+        this.byId.delete(id);
+        found = true;
+      }
+    }
+    return found;
+  }
+
+  upsert(row: PrecomputedRow): void {
+    this.assertOpen("upsert");
+    if (row.vec.length !== this.embedder.dim) {
+      throw new Error(`upsert: vector for ${row.cellId} has dim ${row.vec.length}, embedder ${this.embedder.modelId} wants ${this.embedder.dim} (fail-closed)`);
+    }
+    const add = this.store.add;
+    if (add === undefined) throw new Error("upsert: this vector store cannot add a row after the build");
+    const vec = l2normalize(row.vec);
+    this.withdraw(row.cellId);
+    const id = this.nextId++;
+    add.call(this.store, id, vec);
+    this.byId.set(id, { id, cellId: row.cellId, tokens: tokenize(retrievalText(row.label)), epoch: row.epoch, derived: isDerivedLabel(row.label) });
   }
 
   setRetirements(map: ReadonlyMap<string, string>): void {
@@ -320,12 +354,49 @@ export class SemanticRetriever {
     }
   }
 
+  private reconcileWithheld = new Set<string>();
+  private suppressed = new Set<string>();
+  private listingWithheld = new Set<string>();
+  private unconfirmed = new Set<string>();
   private withheld = new Set<string>();
+  private recombine(): void {
+    this.withheld = new Set([...this.reconcileWithheld, ...this.suppressed, ...this.listingWithheld, ...this.unconfirmed]);
+  }
+  setUnconfirmed(cellIds: Iterable<string>): void {
+    this.unconfirmed = new Set(cellIds);
+    this.recombine();
+  }
+  confirmUnconfirmed(cellId: string): void {
+    if (!this.unconfirmed.delete(cellId)) return;
+    if (!this.reconcileWithheld.has(cellId) && !this.suppressed.has(cellId) && !this.listingWithheld.has(cellId)) this.withheld.delete(cellId);
+  }
+  isUnconfirmed(cellId: string): boolean {
+    return this.unconfirmed.has(cellId);
+  }
   setWithheld(cellIds: Iterable<string>): void {
-    this.withheld = new Set(cellIds);
+    this.reconcileWithheld = new Set(cellIds);
+    this.recombine();
+  }
+  setSuppressed(cellIds: Iterable<string>): void {
+    this.suppressed = new Set(cellIds);
+    this.recombine();
+  }
+  setListingWithheld(cellIds: Iterable<string>): void {
+    this.listingWithheld = new Set(cellIds);
+    this.recombine();
+  }
+  isListingWithheld(cellId: string): boolean {
+    return this.listingWithheld.has(cellId);
   }
   isWithheld(cellId: string): boolean {
-    return this.withheld.has(cellId);
+    return this.reconcileWithheld.has(cellId);
+  }
+  isSuppressed(cellId: string): boolean {
+    return this.suppressed.has(cellId);
+  }
+  private hitsJudge: ((hits: readonly RankedHit[]) => Promise<ReadonlySet<string>> | undefined) | undefined;
+  setHitsJudge(judge: ((hits: readonly RankedHit[]) => Promise<ReadonlySet<string>> | undefined) | undefined): void {
+    this.hitsJudge = judge;
   }
   holds(cellId: string): boolean {
     for (const row of this.byId.values()) if (row.cellId === cellId) return true;
@@ -333,7 +404,7 @@ export class SemanticRetriever {
   }
 
   private retiredOut(row: Row, scope: Scope | undefined, excludeRetired: boolean | undefined): boolean {
-    return excludeRetired === true && row.retiredBy !== undefined && admitsSafely(scope, row.retiredBy);
+    return excludeRetired === true && row.retiredBy !== undefined && !this.withheld.has(row.retiredBy) && admitsSafely(scope, row.retiredBy);
   }
 
   vetCandidates(cellIds: readonly string[], opts?: AdmissionOpts): string[] {
@@ -365,13 +436,16 @@ export class SemanticRetriever {
   async retrieve(query: string, k: number): Promise<string[]> {
     this.assertOpen("retrieve");
     const order = await this.rank(query, k);
-    return order.map((id) => this.byId.get(id)!.cellId);
+    return order.flatMap((id) => {
+      const row = this.byId.get(id);
+      return row === undefined ? [] : [row.cellId];
+    });
   }
 
   async retrieveDetailed(query: string, k: number): Promise<RankedHit[]> {
     this.assertOpen("retrieveDetailed");
     const rows = await this.rankRows(query, k);
-    return rows.map((x) => this.hitOf(x));
+    return rows.filter((x) => this.byId.has(x.id)).map((x) => this.hitOf(x));
   }
 
   private hitOf(x: ScoredRow, scope?: Scope): RankedHit {
@@ -384,7 +458,7 @@ export class SemanticRetriever {
     const sb = row.supersededBy;
     const derived = row.derived ? { derived: true as const } : {};
     const rb = row.retiredBy;
-    const retired = rb !== undefined && admitsSafely(scope, rb) ? { retiredBy: rb } : {};
+    const retired = rb !== undefined && !this.withheld.has(rb) && admitsSafely(scope, rb) ? { retiredBy: rb } : {};
     return sb !== undefined && admitsSafely(scope, sb)
       ? { cellId: row.cellId, supersededBy: sb, matched, ingestEpoch: row.epoch, ...derived, ...retired }
       : { cellId: row.cellId, matched, ingestEpoch: row.epoch, ...derived, ...retired };
@@ -402,14 +476,21 @@ export class SemanticRetriever {
     const seen = new Set<string>();
     const distinct: ScoredRow[] = [];
     for (const x of arr) {
-      const cid = this.byId.get(x.id)!.cellId;
+      const row = this.byId.get(x.id);
+      if (row === undefined) continue;
+      const cid = row.cellId;
       if (seen.has(cid)) continue;
       seen.add(cid);
       distinct.push(x);
     }
     if (distinct.length === 0) return [];
     const keep = floorCut(distinct, cfg);
-    return distinct.slice(0, keep).map((x) => this.hitOf(x, cfg.scope));
+    const hits = distinct.slice(0, keep).map((x) => this.hitOf(x, cfg.scope));
+    const judging = this.hitsJudge?.(hits);
+    if (judging === undefined) return hits;
+    const refused = await judging.catch(() => new Set(hits.filter((h) => h.derived === true).map((h) => h.cellId)));
+    const admitted = new Set(this.vetCandidates(hits.map((h) => h.cellId), cfg));
+    return hits.filter((h) => admitted.has(h.cellId) && !refused.has(h.cellId));
   }
 
   private selectQueryTokens(qtok: Set<string>): Set<string> {
@@ -459,7 +540,7 @@ export class SemanticRetriever {
     for (const [cellId, r] of best) {
       const sb = r.supersededBy;
       const derived = r.derived ? { derived: true as const } : {};
-      const retired = r.retiredBy !== undefined && admitsSafely(scope, r.retiredBy) ? { retiredBy: r.retiredBy } : {};
+      const retired = r.retiredBy !== undefined && !this.withheld.has(r.retiredBy) && admitsSafely(scope, r.retiredBy) ? { retiredBy: r.retiredBy } : {};
       out.push(
         sb !== undefined && admitsSafely(scope, sb)
           ? { cellId, ingestEpoch: r.epoch, supersededBy: sb, ...derived, ...retired }

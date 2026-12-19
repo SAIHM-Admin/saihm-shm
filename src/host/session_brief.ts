@@ -3,12 +3,15 @@ import { encodeCheckpointText, latestCheckpoint, parseCheckpointText, readCheckp
 import type { MintedLedger } from "../derived/ledger.js";
 import type { SaihmDerivedStore } from "../derived/store.js";
 import { verifyResume, type Probe, type ResumeReport } from "../resume/resume.js";
+import type { HostHookArrival } from "./adapter.js";
 import { hostReply, type HostHookReply } from "./reply.js";
 import type { SessionAdmission } from "./sessions.js";
 import { parseSessionStartEvent, type SessionStartSource } from "./session_start_event.js";
 
 export const DEFAULT_BRIEF_MAX_CHARS = 6000;
 export const DEFAULT_BRIEF_SOURCE_TIMEOUT_MS = 1500;
+
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 const NOTE_CHARS = 1500;
 const LINE_CHARS = 300;
@@ -76,7 +79,7 @@ const clip = (s: string, n: number): string => (s.length <= n ? s : `${s.slice(0
 async function sourced<T>(fn: () => Promise<T>, ms: number): Promise<Sourced<T>> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<Sourced<T>>((resolve) => {
-    timer = setTimeout(() => resolve({ ok: false, fault: "timeout" }), ms);
+    timer = setTimeout(() => resolve({ ok: false, fault: "timeout" }), Math.min(ms, MAX_TIMER_MS));
   });
   const run = (async (): Promise<Sourced<T>> => {
     try {
@@ -282,12 +285,29 @@ export class SessionStartBrief {
 }
 
 export interface HookHandler {
-  handle(payload: unknown): Promise<HostHookReply<string> | undefined>;
+  handle(payload: unknown, arrival?: HostHookArrival): Promise<HostHookReply<string> | undefined>;
+  readonly deadlineMs?: number | undefined;
+  flushed?(reply: HostHookReply<string>): void;
+  unflushed?(reply: HostHookReply<string>): void;
 }
 
 export function routeHostHooks(routes: { readonly adapter?: HookHandler; readonly sessionStart?: HookHandler }): HookHandler {
+  const producedBy = new WeakMap<object, HookHandler>();
+  const takeRoute = (reply: HostHookReply<string>): HookHandler | undefined => {
+    const route = producedBy.get(reply);
+    if (route !== undefined) producedBy.delete(reply);
+    return route;
+  };
   return {
-    async handle(payload: unknown): Promise<HostHookReply<string> | undefined> {
+    get deadlineMs(): number | undefined {
+      try {
+        const d: unknown = routes.adapter?.deadlineMs;
+        return typeof d === "number" ? d : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    async handle(payload: unknown, arrival?: HostHookArrival): Promise<HostHookReply<string> | undefined> {
       const name = typeof payload === "object" && payload !== null && !Array.isArray(payload)
         && Object.prototype.hasOwnProperty.call(payload, "hook_event_name")
         ? (payload as Record<string, unknown>)["hook_event_name"]
@@ -295,9 +315,34 @@ export function routeHostHooks(routes: { readonly adapter?: HookHandler; readonl
       const route = name === "SessionStart" ? routes.sessionStart : routes.adapter;
       if (route === undefined) return undefined;
       try {
-        return await route.handle(payload);
+        let forward = arrival;
+        let flushes = false;
+        try {
+          if (arrival?.reportsFlush === true) {
+            if (typeof route.flushed === "function") flushes = true;
+            else forward = { arrivedAt: arrival.arrivedAt, ...(arrival.replyBy !== undefined ? { replyBy: arrival.replyBy } : {}) };
+          }
+        } catch {
+          forward = undefined;
+          flushes = false;
+        }
+        const reply = await route.handle(payload, forward);
+        if (reply !== undefined && flushes) producedBy.set(reply, route);
+        return reply;
       } catch {
         return undefined;
+      }
+    },
+    flushed(reply: HostHookReply<string>): void {
+      try {
+        takeRoute(reply)?.flushed?.(reply);
+      } catch {
+      }
+    },
+    unflushed(reply: HostHookReply<string>): void {
+      try {
+        takeRoute(reply)?.unflushed?.(reply);
+      } catch {
       }
     },
   };
@@ -307,6 +352,7 @@ export function checkpointFromLedger(store: SaihmDerivedStore, ledger: MintedLed
   return async () => {
     const rec = await latestCheckpoint(ledger, thread);
     if (rec === undefined) return undefined;
+    if ((await store.verify(rec.cellId))?.status === "stale") return undefined;
     const state = await readCheckpoint(store, rec.cellId);
     if (state === undefined) throw new Error("the newest checkpoint could not be read");
     return { id: rec.cellId, state };

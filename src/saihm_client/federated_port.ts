@@ -23,6 +23,12 @@ export class FederatedReadPort implements SaihmReadPort {
   get separator(): string {
     return this.sep;
   }
+  get tags(): readonly string[] {
+    return this.sources.map((s) => s.tag);
+  }
+  tagOf(port: unknown): string | undefined {
+    return this.sources.find((s) => s.port === port)?.tag;
+  }
   private recallSourceFailures = 0;
 
   constructor(sources: readonly FederatedSource[], opts: FederatedReadPortOptions = {}) {
@@ -61,6 +67,16 @@ export class FederatedReadPort implements SaihmReadPort {
 
   private prefix(tag: string, cellId: string): string {
     return `${tag}${this.sep}${cellId}`;
+  }
+
+  readsCurrentFor(cellId: string): boolean {
+    for (const s of this.sources) {
+      const p = `${s.tag}${this.sep}`;
+      if (!cellId.startsWith(p)) continue;
+      const inner = cellId.slice(p.length);
+      return s.port.readsCurrentFor !== undefined ? s.port.readsCurrentFor(inner) : s.port.readsCurrent === true;
+    }
+    return false;
   }
 
   readonly stampOf = (cellId: string): LifecycleStamp => {

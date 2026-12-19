@@ -7,7 +7,7 @@ export interface Obligation {
   readonly text: string;
 }
 
-const PROVENANCE = /\b(?:measured|verified|confirmed|observed|probed?|checked|as of)\b|\b\d{4}-\d{2}-\d{2}\b/gi;
+const PROVENANCE = /\b(?:measured|verified|confirmed|observed|probed?|checked|as of)\b|\b\d{4}-\d{2}-\d{2}(?:\b|(?=T\d))/gi;
 const COMMAND = /`([^`]*\b(?:npx|npm|node|git|python3?|bash|sh|curl|ps|free|grep|make|cargo|go|docker)\b[^`]*)`/g;
 const POINTER = /\[\[([^\]]+)\]\]|\[[^\]]+\]\(([^)]+\.md)\)/g;
 const PROHIBITION = /\b(?:NEVER|DO NOT|MUST NOT|REFUSE|FORBIDDEN|WITHDRAWN|SUPERSEDED|RESCINDED)\b/g;
@@ -24,11 +24,16 @@ const KINDS: readonly (readonly [ObligationKind, RegExp])[] = [
 const PROVENANCE_WINDOW = 80;
 const CLAIMISH = /`[^`]+`/g;
 
-function warrantsSomething(text: string, at: number, len: number): boolean {
+function warrantsSomething(claims: readonly (readonly [number, number])[], textLength: number, at: number, len: number): boolean {
   const from = Math.max(0, at - PROVENANCE_WINDOW);
-  const to = Math.min(text.length, at + len + PROVENANCE_WINDOW);
-  const probe = new RegExp(CLAIMISH.source, CLAIMISH.flags);
-  return probe.test(text.slice(from, to));
+  const to = Math.min(textLength, at + len + PROVENANCE_WINDOW);
+  return claims.some(([s, e]) => s < to && e > from);
+}
+
+function claimSpans(text: string): (readonly [number, number])[] {
+  const out: (readonly [number, number])[] = [];
+  for (const m of text.matchAll(new RegExp(CLAIMISH.source, CLAIMISH.flags))) out.push([m.index ?? 0, (m.index ?? 0) + m[0].length]);
+  return out;
 }
 
 export function obligationsOf(
@@ -36,10 +41,11 @@ export function obligationsOf(
   extra: readonly (readonly [ObligationKind, RegExp])[] = [],
 ): Obligation[] {
   const out: Obligation[] = [];
+  let claims: (readonly [number, number])[] | undefined;
   for (const [kind, rx] of [...KINDS, ...extra]) {
     const probe = new RegExp(rx.source, rx.flags);
     for (const m of text.matchAll(probe)) {
-      if (kind === "provenance" && !warrantsSomething(text, m.index ?? 0, m[0].length)) continue;
+      if (kind === "provenance" && !warrantsSomething((claims ??= claimSpans(text)), text.length, m.index ?? 0, m[0].length)) continue;
       const raw = (m[1] ?? m[2] ?? m[0]).trim();
       out.push({ kind, text: rx.flags.includes("i") ? raw.toLowerCase() : raw });
     }

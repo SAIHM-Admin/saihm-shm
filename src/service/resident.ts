@@ -32,6 +32,7 @@ export class ResidentSession {
   private rebuilds = 0;
   private lastBuiltAt: number | undefined;
   private lastError: string | undefined;
+  private freshnessError: string | undefined;
   private retireErrors = 0;
   private readonly leases = new Map<MemorySession, number>();
   private readonly draining = new Map<MemorySession, () => void>();
@@ -67,9 +68,10 @@ export class ResidentSession {
     try {
       token = f();
     } catch (e) {
-      this.lastError = `freshness: ${(e as Error).message}`;
+      this.freshnessError = `freshness: ${(e as Error).message}`;
       return live;
     }
+    this.freshnessError = undefined;
     if (token === this.builtToken || token === this.failedToken) return live;
     if (this.inflight !== undefined) return live;
     await this.rebuild();
@@ -107,6 +109,7 @@ export class ResidentSession {
 
   health(): ResidentHealth {
     const iso = (ms: number) => new Date(ms).toISOString();
+    const why = [this.lastError, this.freshnessError].filter((e): e is string => e !== undefined);
     return {
       ok: true,
       build: this.cfg.build ?? "unknown",
@@ -114,8 +117,8 @@ export class ResidentSession {
       rebuilds: this.rebuilds,
       ...(this.lastBuiltAt !== undefined ? { lastBuiltAt: iso(this.lastBuiltAt) } : {}),
       ...(this.builtToken !== undefined ? { freshness: this.builtToken } : {}),
-      degraded: this.lastError !== undefined,
-      ...(this.lastError !== undefined ? { lastError: this.lastError } : {}),
+      degraded: why.length > 0,
+      ...(why.length > 0 ? { lastError: why.join("; ") } : {}),
       inFlight: this.inflight !== undefined,
       retiring: this.draining.size,
       ...(this.live !== undefined ? { warm: this.live.buildStats } : {}),
@@ -150,9 +153,10 @@ export class ResidentSession {
       let token: string | number | undefined;
       try {
         token = this.cfg.freshness?.();
+        this.freshnessError = undefined;
       } catch (e) {
         token = undefined;
-        this.lastError = `freshness: ${(e as Error).message}`;
+        this.freshnessError = `freshness: ${(e as Error).message}`;
       }
       try {
         const next = await this.cfg.open();

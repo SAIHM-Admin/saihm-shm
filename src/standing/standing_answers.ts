@@ -3,6 +3,8 @@ import { admitsSafely, type Scope } from "../retrieval/scope.js";
 export interface EvidenceRef {
   readonly cellId: string;
   readonly fingerprint: string;
+  readonly version?: string;
+  readonly order?: string;
 }
 
 export interface StandingAnswer {

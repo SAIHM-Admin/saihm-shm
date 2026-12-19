@@ -1,0 +1,45 @@
+import { parseArgs } from "node:util";
+import type { HostHookClientOptions, HostHookTarget } from "../host/client.js";
+
+export function parseHookArgs(argv: readonly string[]): Omit<HostHookClientOptions, "input" | "output"> | undefined {
+  let values: { port?: string; socket?: string; "off-file"?: string; "timeout-ms"?: string; path?: string; "project-dir"?: string };
+  try {
+    ({ values } = parseArgs({
+      args: [...argv],
+      options: {
+        port: { type: "string" },
+        socket: { type: "string" },
+        "off-file": { type: "string" },
+        "timeout-ms": { type: "string" },
+        path: { type: "string" },
+        "project-dir": { type: "string" },
+      },
+      strict: true,
+      allowPositionals: false,
+    }));
+  } catch {
+    return undefined;
+  }
+  if ((values.socket === undefined) === (values.port === undefined)) return undefined;
+  if (values["project-dir"] === undefined || values["project-dir"] === "") return undefined;
+  const target: HostHookTarget = values.socket !== undefined ? { socketPath: values.socket } : { port: Number(values.port) };
+  return {
+    target,
+    projectDir: values["project-dir"],
+    ...(values["off-file"] !== undefined ? { offFile: values["off-file"] } : {}),
+    ...(values["timeout-ms"] !== undefined ? { timeoutMs: Number(values["timeout-ms"]) } : {}),
+    ...(values.path !== undefined ? { path: values.path } : {}),
+  };
+}
+
+export async function runHook(argv: readonly string[]): Promise<void> {
+  try {
+    const opts = parseHookArgs(argv);
+    if (opts === undefined) return;
+    const { runHostHook } = await import("../host/client.js");
+    await runHostHook({ ...opts, input: process.stdin, output: process.stdout });
+  } catch {
+  } finally {
+    process.stdin.destroy();
+  }
+}

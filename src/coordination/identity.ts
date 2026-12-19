@@ -84,7 +84,7 @@ export function deniedBy(agentIdHash: string, denials: readonly DeniedRoute[]): 
     if (p.length < MIN_PREFIX) {
       throw new RangeError(
         `denylist entry ${JSON.stringify(d.agentIdHash)} is shorter than ${MIN_PREFIX} hex characters — ` +
-          `a short prefix denies a whole neighbourhood of unrelated agents`,
+          `a short prefix denies a whole neighborhood of unrelated agents`,
       );
     }
     if (d.reason.trim().length === 0) {

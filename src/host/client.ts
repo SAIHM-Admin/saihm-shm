@@ -1,7 +1,7 @@
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { request } from "node:http";
 import { connect } from "node:net";
-import { isAbsolute } from "node:path";
+import { dirname, isAbsolute } from "node:path";
 import { forwardableEvent, type HostEventName } from "./event.js";
 import { sanitizeHostReply, serializeHostReply } from "./reply.js";
 import { forwardableSessionStart } from "./session_start_event.js";
@@ -20,12 +20,14 @@ export interface HostHookClientOptions {
   readonly offFile?: string;
   readonly projectDir?: string;
   readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly monoClock?: () => string | undefined;
 }
 
 export type HostHookClientOutcome =
   | "off"
   | "foreign-project"
   | "bad-options"
+  | "unsafe-socket"
   | "input-too-large"
   | "not-an-event"
   | "unreachable"
@@ -73,7 +75,49 @@ function within<T>(p: Promise<T>, ms: number): Promise<T | typeof TIMED_OUT> {
 
 type Exchange = { readonly status: number; readonly text: string } | "unreachable" | "timeout" | "reply-too-large";
 
-function post(target: HostHookTarget, path: string, body: string, timeoutMs: number, maxReply: number): Promise<Exchange> {
+export const HOOK_SENT_AT_HEADER = "x-shm-hook-sent-at";
+
+export const HOOK_SENT_MONO_HEADER = "x-shm-hook-sent-mono";
+
+export const HOOK_MONO_CLOCK_HEADER = "x-shm-hook-mono-clock";
+
+const MONO_CLOCK_FORM = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12} (time:\[\d{1,20}\]|-)$/;
+
+export function monoClockId(paths: { readonly bootId: string; readonly timeNs: string } = { bootId: "/proc/sys/kernel/random/boot_id", timeNs: "/proc/self/ns/time" }): string | undefined {
+  try {
+    const boot = readFileSync(paths.bootId, "utf8").trim().toLowerCase();
+    let ns: string;
+    try {
+      ns = readlinkSync(paths.timeNs);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
+      ns = "-";
+    }
+    const id = `${boot} ${ns}`;
+    return MONO_CLOCK_FORM.test(id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function clockToSend(read: () => string | undefined): string | undefined {
+  try {
+    const id = read();
+    return typeof id === "string" && MONO_CLOCK_FORM.test(id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+export const DEFAULT_HOOK_TIMEOUT_MS = 2000;
+
+export const HOOK_TIMEOUT_HEADER = "x-shm-hook-timeout-ms";
+
+export const MAX_HOOK_TIMEOUT_MS = 600_000;
+
+function post(target: HostHookTarget, path: string, body: string, timeoutMs: number, maxReply: number, clock: string | undefined): Promise<Exchange> {
+  const sentAt = Date.now();
+  const sentMono = process.hrtime.bigint();
   return new Promise((resolve) => {
     let settled = false;
     const done = (v: Exchange): void => {
@@ -91,6 +135,9 @@ function post(target: HostHookTarget, path: string, body: string, timeoutMs: num
           "content-type": "application/json",
           "content-length": Buffer.byteLength(body, "utf8"),
           connection: "close",
+          [HOOK_SENT_AT_HEADER]: String(sentAt),
+          ...(clock !== undefined ? { [HOOK_SENT_MONO_HEADER]: String(sentMono), [HOOK_MONO_CLOCK_HEADER]: clock } : {}),
+          [HOOK_TIMEOUT_HEADER]: String(timeoutMs),
         },
         createConnection: () =>
           "port" in target ? connect({ host: "127.0.0.1", port: target.port }) : connect({ path: target.socketPath }),
@@ -113,22 +160,37 @@ function post(target: HostHookTarget, path: string, body: string, timeoutMs: num
       },
     );
     const timer = setTimeout(() => {
-      done("timeout");
-      req.destroy();
+      setImmediate(() => {
+        if (settled) return;
+        done("timeout");
+        req.destroy();
+      });
     }, timeoutMs);
     req.on("error", () => done("unreachable"));
     req.end(body);
   });
 }
 
+function unsafeSocketDir(socketPath: string): boolean {
+  let st;
+  try {
+    st = statSync(dirname(socketPath));
+  } catch {
+    return false;
+  }
+  if (!st.isDirectory() || (st.mode & 0o077) !== 0) return true;
+  return typeof process.getuid === "function" && st.uid !== process.getuid();
+}
+
 export async function runHostHook(opts: HostHookClientOptions): Promise<HostHookClientOutcome> {
   try {
     if (typeof opts.offFile === "string" && opts.offFile !== "" && existsSync(opts.offFile)) return "off";
-    if (opts.projectDir !== undefined && (opts.env ?? process.env)["CLAUDE_PROJECT_DIR"] !== opts.projectDir) return "foreign-project";
+    if (opts.projectDir !== undefined && (opts.env ?? process.env)["CLAUDE_PROJECT_DIR"]?.normalize("NFC") !== opts.projectDir.normalize("NFC")) return "foreign-project";
     const target = checkTarget(opts.target);
     const path = opts.path ?? "/hook";
     if (target === undefined || !/^\/[A-Za-z0-9._~\/-]*$/.test(path)) return "bad-options";
-    const timeoutMs = posIntElse(opts.timeoutMs, 2000);
+    if ("socketPath" in target && unsafeSocketDir(target.socketPath)) return "unsafe-socket";
+    const timeoutMs = Math.min(posIntElse(opts.timeoutMs, 2000), MAX_HOOK_TIMEOUT_MS);
     const text = await within(readBounded(opts.input, posIntElse(opts.maxInputBytes, 8 * 1024 * 1024)), timeoutMs);
     if (text === TIMED_OUT) return "timeout";
     if (text === undefined) return "input-too-large";
@@ -142,7 +204,7 @@ export async function runHostHook(opts: HostHookClientOptions): Promise<HostHook
     if (forward === undefined) return "not-an-event";
     const eventName = forward["hook_event_name"] as HostEventName | "SessionStart";
     const maxReply = posIntElse(opts.maxReplyBytes, 1024 * 1024);
-    const ex = await post(target, path, JSON.stringify(forward), timeoutMs, maxReply);
+    const ex = await post(target, path, JSON.stringify(forward), timeoutMs, maxReply, clockToSend(opts.monoClock ?? monoClockId));
     if (typeof ex === "string") return ex;
     if (ex.status === 204 || (ex.status === 200 && ex.text.trim() === "")) return "no-reply";
     if (ex.status !== 200) return "refused-status";

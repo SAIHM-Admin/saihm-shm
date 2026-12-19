@@ -131,7 +131,7 @@ export function splitHoldout<T>(
   if (byGroup.size < 2) warnings.push(`only ${byGroup.size} group(s) — a group-atomic split cannot divide them`);
   for (const [s, b] of strata) {
     if (b.discovery === 0 || b.heldOut === 0) {
-      warnings.push(`stratum "${s}" appears on ONE side only (${b.discovery}/${b.heldOut}) — a per-stratum difference there is an artefact of the split`);
+      warnings.push(`stratum "${s}" appears on ONE side only (${b.discovery}/${b.heldOut}) — a per-stratum difference there is an artifact of the split`);
     }
   }
 

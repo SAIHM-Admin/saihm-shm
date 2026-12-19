@@ -13,8 +13,8 @@ interface Dated {
 }
 
 export type AuditEvent =
-  | (Dated & { readonly kind: "erasure"; readonly cellId: string })
-  | (Dated & { readonly kind: "cascade"; readonly erased: string; readonly forgotten: readonly string[]; readonly refused: number; readonly failed: number })
+  | (Dated & { readonly kind: "erasure"; readonly cellId: string; readonly because?: string })
+  | (Dated & { readonly kind: "cascade"; readonly erased: string; readonly forgotten: readonly string[]; readonly refused: number; readonly failed: number; readonly because?: Readonly<Record<string, string>> })
   | (Dated & {
       readonly kind: "injection";
       readonly fired: boolean;
@@ -94,15 +94,21 @@ export class AuditTrail {
     return out;
   }
 
-  erasureListener(): ErasureListener {
+  erasureListener(because?: (cellId: string) => string | undefined): ErasureListener {
     return (cellId) => {
-      this.record({ kind: "erasure", cellId });
+      let why: string | undefined;
+      try {
+        why = because?.(cellId);
+      } catch {
+        why = undefined;
+      }
+      this.record({ kind: "erasure", cellId, ...(why !== undefined ? { because: why } : {}) });
     };
   }
 
   cascadeListener(): (report: CascadeReport) => void {
     return (r) => {
-      this.record({ kind: "cascade", erased: r.erased, forgotten: [...r.forgotten], refused: r.refused.length, failed: r.failed.length });
+      this.record({ kind: "cascade", erased: r.erased, forgotten: [...r.forgotten], refused: r.refused.length, failed: r.failed.length, ...(r.because !== undefined ? { because: { ...r.because } } : {}) });
     };
   }
 

@@ -6,6 +6,8 @@ export {
   parseScopeSpec,
   type ServiceOptions,
   type RecallRequest,
+  RECALL_TEXT_MAX_K,
+  RECALL_TEXT_MAX_CHARS,
   type RecallHit,
   type RecallResponse,
   type PreactRequest,

@@ -63,7 +63,9 @@ export class CorpusWarmer {
     let consumed = 0;
 
     const entries = await this.index.readIndex();
-    const live = entries.filter((e) => !e.forgotten).sort((a, b) => b.epoch - a.epoch);
+    const firstListing = new Map<string, IndexEntry>();
+    for (const e of entries) if (!firstListing.has(e.cellId)) firstListing.set(e.cellId, e);
+    const live = [...firstListing.values()].filter((e) => !e.forgotten).sort((a, b) => b.epoch - a.epoch);
     const scanned = live.length;
 
     let storedSet: Set<string>;

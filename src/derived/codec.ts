@@ -48,7 +48,8 @@ export function validateHeader(raw: unknown): DerivedHeader {
     if (typeof r["fingerprint"] !== "string" || !/^[a-z0-9]+:[0-9a-f]+$/.test(r["fingerprint"])) bad(`source ${r["cellId"].slice(0, 12)}… has no scoped fingerprint`);
     if (seen.has(r["cellId"])) bad(`source ${r["cellId"].slice(0, 12)}… listed twice`);
     seen.add(r["cellId"]);
-    sources.push({ cellId: r["cellId"], fingerprint: r["fingerprint"] });
+    if (r["version"] !== undefined && (typeof r["version"] !== "string" || r["version"] === "")) bad(`source ${r["cellId"].slice(0, 12)}… has a malformed version`);
+    sources.push({ cellId: r["cellId"], fingerprint: r["fingerprint"], ...(typeof r["version"] === "string" ? { version: r["version"] } : {}) });
   }
   if (typeof h["derivedAtEpoch"] !== "number" || !Number.isFinite(h["derivedAtEpoch"]) || h["derivedAtEpoch"] < 0) bad("derivedAtEpoch is not a non-negative finite number");
   if (typeof h["ownership"] !== "string" || !OWNERSHIPS.has(h["ownership"])) bad(`unknown ownership ${JSON.stringify(h["ownership"])}`);

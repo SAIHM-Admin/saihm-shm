@@ -1,16 +1,39 @@
 import { randomBytes, createCipheriv, createDecipheriv } from "node:crypto";
-import { chmod, readFile, rm, stat } from "node:fs/promises";
-import { writeFileAtomic } from "./atomic_write.js";
+import { chmod, readdir, readFile, rename, rm, stat } from "node:fs/promises";
+import { removeStaleTempsIn, writeFileAtomic } from "./atomic_write.js";
 import { requireDir } from "./require_dir.js";
+import { tenantFilePath } from "./tenant_file.js";
 import { assertStateDir, ensureStateDir } from "./state_dir.js";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import type { ExpectedSpace, LoadResult, PersistedRow, StoreHeader } from "./types.js";
 
 const MAGIC = Buffer.from("SHM1", "ascii");
+export const WRONG_KEY_REASON = "decryption/authentication failed (wrong key or tampered file)";
+
+const ERASED_MAGIC = Buffer.from("SHME", "ascii");
+const ERASED_KIND = "erased-entries";
+export const MAX_ERASED_RECORD_BYTES = 16 * 1024 * 1024;
+const OWED_MAGIC = Buffer.from("SHMO", "ascii");
+const OWED_KIND = "host-owed";
 const IV_LEN = 12;
 const TAG_LEN = 16;
 const KEY_LEN = 32;
 const MAX_HEADER_LEN = 64 * 1024;
+
+export type ErasedLoad =
+  | { readonly state: "absent"; readonly legacy?: "another tenant's" }
+  | { readonly state: "invalid"; readonly reason: string; readonly newerFormat?: number; readonly foreignTenant?: true; readonly legacy?: "unattributable"; readonly mayBeGood?: true }
+  | { readonly state: "loaded"; readonly payload: Buffer; readonly legacy?: string };
+
+export type HostOwedOpen =
+  | { readonly state: "opened"; readonly payload: Buffer }
+  | { readonly state: "newer"; readonly formatVersion: number }
+  | { readonly state: "refused"; readonly reason: string };
+
+export interface HostOwedCipher {
+  seal(payload: Uint8Array): Promise<Uint8Array>;
+  open(file: Uint8Array): Promise<HostOwedOpen>;
+}
 
 export interface EncryptedIndexStoreConfig {
   readonly dir: string;
@@ -23,6 +46,9 @@ export class EncryptedIndexStore {
   readonly dir: string;
   private readonly injectedKey: Buffer | undefined;
   private cachedKey: Buffer | undefined;
+  private keyInFlight: Promise<Buffer> | undefined;
+  private orphansRemoved = 0;
+  private orphanFailures = 0;
 
   constructor(cfg: EncryptedIndexStoreConfig) {
     this.dir = requireDir("EncryptedIndexStore", cfg.dir);
@@ -44,6 +70,96 @@ export class EncryptedIndexStore {
     return join(this.dir, "index.key");
   }
 
+  get erasedPath(): string {
+    return tenantFilePath(this.dir, "erased.v1.", this.tenantId, ".enc");
+  }
+
+  get legacyErasedPath(): string {
+    return join(this.dir, "erased.v1.enc");
+  }
+
+  async loadErased(): Promise<ErasedLoad> {
+    const own = await this.readErasedFile(this.erasedPath);
+    if (own.state !== "absent") return own;
+    const legacy = await this.readErasedFile(this.legacyErasedPath);
+    if (legacy.state === "absent") return legacy;
+    if (legacy.state === "loaded") {
+      try {
+        await rename(this.legacyErasedPath, this.erasedPath);
+        return { ...legacy, legacy: "moved" };
+      } catch (e) {
+        return { ...legacy, legacy: `read, not moved (${(e as NodeJS.ErrnoException)?.code ?? "error"})` };
+      }
+    }
+    if (legacy.foreignTenant === true) return { state: "absent", legacy: "another tenant's" };
+    return { state: "invalid", reason: `the fixed-name record does not authenticate under this tenant (${legacy.reason}): left as it is`, legacy: "unattributable", ...(legacy.mayBeGood === true ? { mayBeGood: true as const } : {}) };
+  }
+
+  private async readErasedFile(path: string): Promise<ErasedLoad> {
+    assertStateDir("EncryptedIndexStore", this.dir);
+    let file: Buffer;
+    try {
+      const st = await stat(path);
+      if (st.size > MAX_ERASED_RECORD_BYTES + MAX_HEADER_LEN + 64) return { state: "invalid", reason: `larger than ${MAX_ERASED_RECORD_BYTES} bytes`, mayBeGood: true };
+      file = await readFile(path);
+    } catch (e) {
+      if ((e as NodeJS.ErrnoException)?.code === "ENOENT") return { state: "absent" };
+      return { state: "invalid", reason: `unreadable: ${(e as NodeJS.ErrnoException)?.code ?? "error"}`, mayBeGood: true };
+    }
+    const env = parseEnvelope(file, ERASED_MAGIC);
+    if (typeof env === "string") return { state: "invalid", reason: env };
+    const h = env.header as { formatVersion?: unknown; kind?: unknown; tenantId?: unknown } | null;
+    if (typeof h !== "object" || h === null) return { state: "invalid", reason: "header not an object" };
+    if (h.formatVersion !== 1) {
+      const newer = typeof h.formatVersion === "number" && Number.isSafeInteger(h.formatVersion) && h.formatVersion > 1;
+      return { state: "invalid", reason: `unsupported formatVersion ${String(h.formatVersion)}`, ...(newer ? { newerFormat: h.formatVersion as number } : {}) };
+    }
+    if (h.kind !== ERASED_KIND) return { state: "invalid", reason: "not an erased-entry record" };
+    if (h.tenantId !== this.tenantId) return { state: "invalid", reason: "tenant mismatch", foreignTenant: true };
+    let key: Buffer;
+    try {
+      key = await this.getKey();
+    } catch {
+      return { state: "invalid", reason: "the store key could not be read", mayBeGood: true };
+    }
+    const payload = openEnvelope(key, env);
+    if (payload === undefined) return { state: "invalid", reason: WRONG_KEY_REASON };
+    return { state: "loaded", payload };
+  }
+
+  async saveErased(payload: Uint8Array): Promise<void> {
+    if (payload.byteLength > MAX_ERASED_RECORD_BYTES) throw new Error(`refusing to persist the erased-entry record: ${payload.byteLength} B, over the ${MAX_ERASED_RECORD_BYTES} B it can be read back at`);
+    const key = await this.getKey();
+    const headerBytes = Buffer.from(JSON.stringify({ formatVersion: 1, kind: ERASED_KIND, tenantId: this.tenantId }), "utf8");
+    if (headerBytes.length > MAX_HEADER_LEN) throw new Error(`refusing to persist the erased-entry record: header is ${headerBytes.length} B, over the ${MAX_HEADER_LEN} B this store can read back`);
+    await this.atomicWrite(this.erasedPath, sealEnvelope(key, ERASED_MAGIC, headerBytes, Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength)));
+  }
+
+  hostOwedCipher(): HostOwedCipher {
+    return {
+      seal: async (payload) => {
+        const key = await this.getKey();
+        const headerBytes = Buffer.from(JSON.stringify({ formatVersion: 1, kind: OWED_KIND, tenantId: this.tenantId }), "utf8");
+        if (headerBytes.length > MAX_HEADER_LEN) throw new Error(`refusing to persist the owed-id log: header is ${headerBytes.length} B, over the ${MAX_HEADER_LEN} B this store can read back`);
+        return sealEnvelope(key, OWED_MAGIC, headerBytes, Buffer.from(payload.buffer, payload.byteOffset, payload.byteLength));
+      },
+      open: async (file) => {
+        const env = parseEnvelope(Buffer.from(file.buffer, file.byteOffset, file.byteLength), OWED_MAGIC);
+        if (typeof env === "string") return { state: "refused", reason: env };
+        const h = env.header as { formatVersion?: unknown; kind?: unknown; tenantId?: unknown } | null;
+        if (typeof h !== "object" || h === null) return { state: "refused", reason: "header not an object" };
+        if (h.formatVersion !== 1) {
+          const v = h.formatVersion;
+          return typeof v === "number" && Number.isSafeInteger(v) && v > 1 ? { state: "newer", formatVersion: v } : { state: "refused", reason: `unsupported formatVersion ${String(v)}` };
+        }
+        if (h.kind !== OWED_KIND) return { state: "refused", reason: "not an owed-id log" };
+        if (h.tenantId !== this.tenantId) return { state: "refused", reason: "tenant mismatch" };
+        const payload = openEnvelope(await this.getKey(), env);
+        return payload === undefined ? { state: "refused", reason: WRONG_KEY_REASON } : { state: "opened", payload };
+      },
+    };
+  }
+
   async load(expect: ExpectedSpace): Promise<LoadResult> {
     assertStateDir("EncryptedIndexStore", this.dir);
     let file: Buffer;
@@ -54,27 +170,10 @@ export class EncryptedIndexStore {
       return { state: "invalid", reason: `unreadable: ${String(e)}` };
     }
 
-    if (file.length < MAGIC.length + 4) return { state: "invalid", reason: "truncated envelope" };
-    if (!file.subarray(0, MAGIC.length).equals(MAGIC)) return { state: "invalid", reason: "bad magic" };
-    const headerLen = file.readUInt32LE(MAGIC.length);
-    if (headerLen === 0 || headerLen > MAX_HEADER_LEN) {
-      return { state: "invalid", reason: `implausible header length ${headerLen}` };
-    }
-    const headerStart = MAGIC.length + 4;
-    const ivStart = headerStart + headerLen;
-    const ctStart = ivStart + IV_LEN + TAG_LEN;
-    if (file.length < ctStart) return { state: "invalid", reason: "truncated header/iv/tag" };
-    const headerBytes = file.subarray(headerStart, ivStart);
-    const iv = file.subarray(ivStart, ivStart + IV_LEN);
-    const tag = file.subarray(ivStart + IV_LEN, ctStart);
-    const ciphertext = file.subarray(ctStart);
-
-    let header: StoreHeader;
-    try {
-      header = JSON.parse(headerBytes.toString("utf8")) as StoreHeader;
-    } catch {
-      return { state: "invalid", reason: "header not JSON" };
-    }
+    const env = parseEnvelope(file, MAGIC);
+    if (typeof env === "string") return { state: "invalid", reason: env };
+    const header = env.header as StoreHeader;
+    if (typeof header !== "object" || header === null) return { state: "invalid", reason: "header not JSON" };
     if (header.formatVersion !== 1) {
       return { state: "invalid", reason: `unsupported formatVersion ${String(header.formatVersion)}` };
     }
@@ -92,15 +191,8 @@ export class EncryptedIndexStore {
     }
 
     const key = await this.getKey();
-    let payload: Buffer;
-    try {
-      const d = createDecipheriv("aes-256-gcm", key, iv);
-      d.setAAD(headerBytes);
-      d.setAuthTag(tag);
-      payload = Buffer.concat([d.update(ciphertext), d.final()]);
-    } catch {
-      return { state: "invalid", reason: "decryption/authentication failed (wrong key or tampered file)" };
-    }
+    const payload = openEnvelope(key, env);
+    if (payload === undefined) return { state: "invalid", reason: WRONG_KEY_REASON };
 
     const parsed = decodeRows(payload, header.dim);
     if (typeof parsed === "string") return { state: "invalid", reason: parsed };
@@ -128,26 +220,49 @@ export class EncryptedIndexStore {
     }
 
     const payload = encodeRows(rows, space.dim);
-    const iv = randomBytes(IV_LEN);
-    const c = createCipheriv("aes-256-gcm", key, iv);
-    c.setAAD(headerBytes);
-    const ciphertext = Buffer.concat([c.update(payload), c.final()]);
-    const tag = c.getAuthTag();
+    await this.atomicWrite(this.filePath, sealEnvelope(key, MAGIC, headerBytes, payload));
+    await this.sweepOrphanTemps();
+  }
 
-    const lenBuf = Buffer.alloc(4);
-    lenBuf.writeUInt32LE(headerBytes.length, 0);
-    const out = Buffer.concat([MAGIC, lenBuf, headerBytes, iv, tag, ciphertext]);
-    await this.atomicWrite(this.filePath, out);
+  private async sweepOrphanTemps(): Promise<void> {
+    try {
+      const names = await readdir(this.dir);
+      const r = await removeStaleTempsIn(this.dir, names, (target) => target === basename(this.filePath));
+      this.orphansRemoved += r.removed;
+      this.orphanFailures += r.failed;
+    } catch {
+      this.orphanFailures++;
+    }
+  }
+
+  get orphanTempSweep(): { readonly removed: number; readonly failures: number } {
+    return { removed: this.orphansRemoved, failures: this.orphanFailures };
   }
 
   async clear(): Promise<void> {
     await rm(this.filePath, { force: true });
   }
 
-  private async getKey(): Promise<Buffer> {
-    if (this.injectedKey) return this.injectedKey;
-    if (this.cachedKey) return this.cachedKey;
-    assertStateDir("EncryptedIndexStore", this.dir);
+  private getKey(): Promise<Buffer> {
+    if (this.injectedKey) return Promise.resolve(this.injectedKey);
+    if (this.cachedKey) return Promise.resolve(this.cachedKey);
+    try {
+      assertStateDir("EncryptedIndexStore", this.dir);
+    } catch (e) {
+      return Promise.reject(e);
+    }
+    if (this.keyInFlight === undefined) {
+      const p = this.readOrCreateKey();
+      const done = (): void => {
+        if (this.keyInFlight === p) this.keyInFlight = undefined;
+      };
+      this.keyInFlight = p;
+      p.then(done, done);
+    }
+    return this.keyInFlight;
+  }
+
+  private async readOrCreateKey(): Promise<Buffer> {
     try {
       const raw = await readFile(this.keyPath);
       if (raw.length !== KEY_LEN) {
@@ -173,6 +288,55 @@ export class EncryptedIndexStore {
     await ensureStateDir("EncryptedIndexStore", this.dir);
     await writeFileAtomic(path, data);
   }
+}
+
+interface Envelope {
+  readonly headerBytes: Buffer;
+  readonly header: unknown;
+  readonly iv: Buffer;
+  readonly tag: Buffer;
+  readonly ciphertext: Buffer;
+}
+
+function parseEnvelope(file: Buffer, magic: Buffer): Envelope | string {
+  if (file.length < magic.length + 4) return "truncated envelope";
+  if (!file.subarray(0, magic.length).equals(magic)) return "bad magic";
+  const headerLen = file.readUInt32LE(magic.length);
+  if (headerLen === 0 || headerLen > MAX_HEADER_LEN) return `implausible header length ${headerLen}`;
+  const headerStart = magic.length + 4;
+  const ivStart = headerStart + headerLen;
+  const ctStart = ivStart + IV_LEN + TAG_LEN;
+  if (file.length < ctStart) return "truncated header/iv/tag";
+  const headerBytes = file.subarray(headerStart, ivStart);
+  let header: unknown;
+  try {
+    header = JSON.parse(headerBytes.toString("utf8"));
+  } catch {
+    return "header not JSON";
+  }
+  return { headerBytes, header, iv: file.subarray(ivStart, ivStart + IV_LEN), tag: file.subarray(ivStart + IV_LEN, ctStart), ciphertext: file.subarray(ctStart) };
+}
+
+function openEnvelope(key: Buffer, env: Envelope): Buffer | undefined {
+  try {
+    const d = createDecipheriv("aes-256-gcm", key, env.iv);
+    d.setAAD(env.headerBytes);
+    d.setAuthTag(env.tag);
+    return Buffer.concat([d.update(env.ciphertext), d.final()]);
+  } catch {
+    return undefined;
+  }
+}
+
+function sealEnvelope(key: Buffer, magic: Buffer, headerBytes: Buffer, payload: Buffer): Buffer {
+  const iv = randomBytes(IV_LEN);
+  const c = createCipheriv("aes-256-gcm", key, iv);
+  c.setAAD(headerBytes);
+  const ciphertext = Buffer.concat([c.update(payload), c.final()]);
+  const tag = c.getAuthTag();
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32LE(headerBytes.length, 0);
+  return Buffer.concat([magic, lenBuf, headerBytes, iv, tag, ciphertext]);
 }
 
 function encodeRows(rows: readonly PersistedRow[], dim: number): Buffer {

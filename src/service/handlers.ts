@@ -2,10 +2,11 @@ import type { ResidentSession, ResidentHealth } from "./resident.js";
 import type { InjectionBudget, InjectionResult } from "../inject/proactive_injector.js";
 import { deriveActionCue, type PendingAction } from "../inject/action_cue.js";
 import type { Scope, ScopeSpec } from "../retrieval/scope.js";
-import type { WorkstreamAccount } from "../session/memory_session.js";
+import type { MemorySession, WorkstreamAccount } from "../session/memory_session.js";
 import { DEFAULT_ANSWER_CONFIG } from "../answer/answer_layer.js";
 import { LatencyRecorder, SERVICE_TIERS, evaluateServiceLevel, evaluateTierLevel, type ServiceLevel, type ServiceLevelVerdict, type TierLevelVerdict } from "./service_level.js";
 import type { Tier } from "../tiers/membership.js";
+import type { RecalledBody } from "../saihm_client/types.js";
 
 export class ServiceError extends Error {
   constructor(
@@ -19,7 +20,9 @@ export class ServiceError extends Error {
 
 export interface ServiceOptions {
   readonly guidanceScope?: Scope;
+  readonly preact?: boolean;
   readonly injectBudget?: InjectionBudget;
+  readonly relevanceFloor?: number;
   readonly preactBudget?: InjectionBudget;
   readonly nowEpoch?: () => number;
   readonly serviceLevels?: Readonly<Record<string, ServiceLevel>>;
@@ -30,10 +33,14 @@ export interface ServiceOptions {
 
 export type ServiceHealth = ResidentHealth & { readonly serviceLevels?: readonly ServiceLevelVerdict[]; readonly tierLevels?: readonly TierLevelVerdict[] };
 
+export const RECALL_TEXT_MAX_K = 20;
+export const RECALL_TEXT_MAX_CHARS = 2000;
+
 export interface RecallRequest {
   readonly q: string;
   readonly k?: number;
   readonly asOfEpoch?: number;
+  readonly text?: boolean;
 }
 
 export interface RecallHit {
@@ -42,6 +49,11 @@ export interface RecallHit {
   readonly derived?: true;
   readonly supersededBy?: string;
   readonly retiredBy?: string;
+  readonly text?: string;
+  readonly truncated?: true;
+  readonly partial?: true;
+  readonly textUnavailable?: "unavailable" | "fetch-failed";
+  readonly textUnavailableCause?: string;
 }
 
 export interface RecallResponse {
@@ -50,6 +62,53 @@ export interface RecallResponse {
   readonly ms: number;
   readonly hits: readonly RecallHit[];
   readonly detailed: boolean;
+  readonly text?: true;
+}
+
+export function parseRecallTextFlag(values: readonly string[]): boolean | undefined {
+  if (values.length === 0) return undefined;
+  if (values.length > 1) throw new ServiceError(400, "text given more than once");
+  if (values[0] === "1") return true;
+  if (values[0] === "0") return false;
+  throw new ServiceError(400, "text must be 1 or 0");
+}
+
+async function withTexts(session: Pick<MemorySession, "bodies" | "bus">, hits: readonly RecallHit[]): Promise<RecallHit[]> {
+  const erasedDuring = new Set<string>();
+  const unsubscribe = session.bus.subscribeOwn((cellId) => {
+    erasedDuring.add(cellId);
+  });
+  let fetched: readonly RecalledBody[];
+  try {
+    fetched = await session.bodies.fetchByIds([...new Set(hits.map((h) => h.cellId))]);
+  } catch (e) {
+    let name = "";
+    try {
+      const n: unknown = e instanceof Error ? e.name : undefined;
+      if (typeof n === "string") name = n;
+    } catch {
+    }
+    const cause = /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(name) ? name : "Error";
+    return hits.map((h) => ({ ...h, textUnavailable: "fetch-failed" as const, textUnavailableCause: cause }));
+  } finally {
+    unsubscribe();
+  }
+  const byId = new Map<string, RecalledBody>();
+  for (const b of Array.isArray(fetched) ? fetched : []) {
+    if (typeof b === "object" && b !== null && typeof b.cellId === "string" && !byId.has(b.cellId)) byId.set(b.cellId, b);
+  }
+  return hits.map((h) => {
+    const b = byId.get(h.cellId);
+    if (b === undefined || typeof b.plaintext !== "string" || erasedDuring.has(h.cellId)) return { ...h, textUnavailable: "unavailable" as const };
+    const cps = Array.from(b.plaintext.slice(0, 2 * (RECALL_TEXT_MAX_CHARS + 1)));
+    const cut = cps.length > RECALL_TEXT_MAX_CHARS;
+    return {
+      ...h,
+      text: (cut ? cps.slice(0, RECALL_TEXT_MAX_CHARS) : cps).join(""),
+      ...(cut ? { truncated: true as const } : {}),
+      ...(b.partial === true ? { partial: true as const } : {}),
+    };
+  });
 }
 
 export interface PreactRequest {
@@ -150,52 +209,60 @@ export class ServiceHandlers {
   }
 
   async recall(req: RecallRequest): Promise<RecallResponse> {
-    return this.timed("recall", () => this.recallBody(req));
+    return this.timed(req.text === true ? "recall-text" : "recall", () => this.recallBody(req));
   }
 
   private async recallBody(req: RecallRequest): Promise<RecallResponse> {
     const q = nonEmpty(req.q, "q");
     const k = Number.isFinite(req.k) && (req.k as number) >= 1 ? Math.floor(req.k as number) : DEFAULT_ANSWER_CONFIG.topK;
+    if (req.text !== undefined && typeof req.text !== "boolean") throw new ServiceError(400, "text must be true or false");
+    const withText = req.text === true;
+    if (withText && k > RECALL_TEXT_MAX_K) throw new ServiceError(400, `k must be at most ${RECALL_TEXT_MAX_K} when text is asked for`);
     return this.resident.use(async (session) => {
       const t0 = Date.now();
       const selOpts = { maxK: k, ...(req.asOfEpoch !== undefined ? { asOfEpoch: req.asOfEpoch } : {}) };
       const rr = session.answerRetriever;
+      let detailed: boolean;
+      let hits: RecallHit[];
       if (typeof rr.selectDetailed === "function") {
-        const hits = await rr.selectDetailed(q, selOpts);
-        return {
-          q,
-          k,
-          ms: Date.now() - t0,
-          detailed: true,
-          hits: hits.map((h, i) => ({
-            cellId: h.cellId,
-            rank: i + 1,
-            ...(h.derived === true ? { derived: true as const } : {}),
-            ...(h.supersededBy !== undefined ? { supersededBy: h.supersededBy } : {}),
-            ...(h.retiredBy !== undefined ? { retiredBy: h.retiredBy } : {}),
-          })),
-        };
+        detailed = true;
+        hits = (await rr.selectDetailed(q, selOpts)).map((h, i) => ({
+          cellId: h.cellId,
+          rank: i + 1,
+          ...(h.derived === true ? { derived: true as const } : {}),
+          ...(h.supersededBy !== undefined ? { supersededBy: h.supersededBy } : {}),
+          ...(h.retiredBy !== undefined ? { retiredBy: h.retiredBy } : {}),
+        }));
+      } else {
+        detailed = false;
+        hits = (await rr.select(q, selOpts)).map((cellId, i) => ({ cellId, rank: i + 1 }));
       }
-      const ids = await rr.select(q, selOpts);
-      return { q, k, ms: Date.now() - t0, detailed: false, hits: ids.map((cellId, i) => ({ cellId, rank: i + 1 })) };
+      const ms = Date.now() - t0;
+      if (!withText) return { q, k, ms, detailed, hits };
+      return { q, k, ms, detailed, hits: await withTexts(session, hits.slice(0, k)), text: true };
     });
+  }
+
+  private injectorOptions(budget: InjectionBudget | undefined): { budget?: InjectionBudget; relevanceFloor?: number } {
+    return { ...(budget !== undefined ? { budget } : {}), ...(this.opts.relevanceFloor !== undefined ? { relevanceFloor: this.opts.relevanceFloor } : {}) };
   }
 
   async inject(req: { readonly taskContext: string; readonly budget?: InjectionBudget }): Promise<InjectionResult> {
     return this.timed("inject", async () => {
       const task = nonEmpty(req.taskContext, "taskContext");
       const budget = req.budget ?? this.opts.injectBudget;
-      return this.resident.use((session) => session.proactiveInjector(budget !== undefined ? { budget } : {}).assemble(task));
+      return this.resident.use((session) => session.proactiveInjector(this.injectorOptions(budget)).assemble(task));
     });
   }
 
   async preact(req: PreactRequest): Promise<PreactResponse | undefined> {
     return this.timed("preact", async () => {
+      if (this.opts.preact === false || this.opts.guidanceScope === undefined) return undefined;
       const cue = deriveActionCue(req as PendingAction);
       if (cue === "") return undefined;
       const budget = this.opts.preactBudget;
       const result = await this.resident.use((session) =>
-        session.proactiveInjector(budget !== undefined ? { budget } : {}).assemble(cue, undefined, undefined, this.opts.guidanceScope),
+        session.proactiveInjector(this.injectorOptions(budget)).assemble(cue, undefined, undefined, this.opts.guidanceScope),
       );
       if (result.injected.length === 0) return undefined;
       return { cue, result, rendered: renderInjectionText(result) };
