@@ -74,12 +74,12 @@ function earliestWallMapping(sent: number): number {
   return Number.POSITIVE_INFINITY;
 }
 
-function sentAtOf(sentHeader: string | string[] | undefined): number | undefined {
+function sentAtOf(sentHeader: string | string[] | undefined, olderOffsets = true): number | undefined {
   const sent = typeof sentHeader === "string" && /^\d{1,16}$/.test(sentHeader.trim()) ? Number(sentHeader.trim()) : Number.NaN;
   const perf = performance.now();
   const wall = Date.now();
   if (!Number.isFinite(sent) || sent > wall || wall - sent > SENT_MAX_AGE_MS) return undefined;
-  return Math.min(perf - (wall - sent), earliestWallMapping(sent)) - WALL_WHOLE_MS;
+  return Math.min(perf - (wall - sent), olderOffsets ? earliestWallMapping(sent) : Number.POSITIVE_INFINITY) - WALL_WHOLE_MS;
 }
 
 let ownMonoClock: string | undefined;
@@ -101,10 +101,7 @@ function sentMonoOf(monoHeader: string | string[] | undefined, clockHeader: stri
 }
 
 function sentOf(sentHeader: string | string[] | undefined, monoHeader: string | string[] | undefined, clockHeader: string | string[] | undefined): number | undefined {
-  const wall = sentAtOf(sentHeader);
-  const mono = sentMonoOf(monoHeader, clockHeader);
-  if (wall === undefined) return mono;
-  return mono === undefined ? wall : Math.min(wall, mono);
+  return sentMonoOf(monoHeader, clockHeader) ?? sentAtOf(sentHeader);
 }
 
 export function hookArrival(sentHeader: string | string[] | undefined, arrivedAt: number, monoHeader?: string | string[] | undefined, clockHeader?: string | string[] | undefined): number {
@@ -127,12 +124,12 @@ export function hookTimeoutOf(header: string | string[] | undefined): number | u
 }
 
 export function hookArrivalOf(headers: Readonly<Record<string, string | string[] | undefined>>, routeAt: number, freeAt?: number, lastFreeAt?: number): HostHookArrival {
-  const wall = sentAtOf(headers[HOOK_SENT_AT_HEADER]);
-  const mono = sentMonoOf(headers[HOOK_SENT_MONO_HEADER], headers[HOOK_MONO_CLOCK_HEADER]);
   const finite = (t: number | undefined): t is number => typeof t === "number" && Number.isFinite(t);
+  const mono = sentMonoOf(headers[HOOK_SENT_MONO_HEADER], headers[HOOK_MONO_CLOCK_HEADER]);
+  const wall = mono !== undefined ? undefined : sentAtOf(headers[HOOK_SENT_AT_HEADER], !finite(lastFreeAt));
   const free = finite(freeAt) ? freeAt : Number.POSITIVE_INFINITY;
   const arrivedAt = mono !== undefined
-    ? Math.min(routeAt, mono, wall ?? Number.POSITIVE_INFINITY)
+    ? Math.min(routeAt, mono)
     : wall !== undefined
       ? Math.min(routeAt, wall, finite(lastFreeAt) ? lastFreeAt : free)
       : Math.min(routeAt, free);

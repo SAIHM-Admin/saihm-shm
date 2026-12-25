@@ -3,7 +3,7 @@ export {
   DERIVED_MARKER, DERIVED_LABEL_MAX, DERIVED_MAX_SOURCES,
   type DerivedItem, type DerivedHeader, type DerivedKind, type DerivedOwnership,
 } from "./codec.js";
-export { InMemoryMintedLedger, FileMintedLedger, type MintedLedger, type MintedRecord, type DestructionAttestation, type DeveloperErase } from "./ledger.js";
+export { InMemoryMintedLedger, FileMintedLedger, type MintedLedger, type MintedRecord, type DestructionAttestation, type DeveloperErase, type FoundGone } from "./ledger.js";
 export { SaihmDerivedStore, type SaihmDerivedStoreOptions, type CommitInput, type CommitReceipt, type CascadeReport, type AttestationRetryReport } from "./store.js";
 export { HeaderLineageIndex } from "./lineage_index.js";
 export {

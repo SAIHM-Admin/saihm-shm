@@ -14,7 +14,7 @@ export interface StandingAnswer {
   readonly writtenAtEpoch: number;
 }
 
-export type FingerprintLookup = (cellId: string) => string | undefined;
+export type FingerprintLookup = (cellId: string, recorded?: EvidenceRef) => string | undefined;
 
 export type StandingStatus = "fresh" | "stale" | "unauditable";
 
@@ -36,7 +36,7 @@ export function verifyStandingAnswer(
   for (const ref of answer.evidence) {
     let current: string | undefined;
     try {
-      current = fingerprintOf(ref.cellId);
+      current = fingerprintOf(ref.cellId, ref);
     } catch {
       current = undefined;
     }

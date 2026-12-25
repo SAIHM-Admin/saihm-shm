@@ -352,7 +352,7 @@ export function checkpointFromLedger(store: SaihmDerivedStore, ledger: MintedLed
   return async () => {
     const rec = await latestCheckpoint(ledger, thread);
     if (rec === undefined) return undefined;
-    if ((await store.verify(rec.cellId))?.status === "stale") return undefined;
+    if ((await store.verify(rec.cellId))?.status === "stale" || (await store.isHidden?.(rec.cellId)) === true) return undefined;
     const state = await readCheckpoint(store, rec.cellId);
     if (state === undefined) throw new Error("the newest checkpoint could not be read");
     return { id: rec.cellId, state };

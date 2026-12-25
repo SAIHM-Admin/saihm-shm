@@ -19,6 +19,7 @@ import { restoreOrCold, takeSnapshot, type TakeOutcome, type WarmStart } from ".
 import { decodeIndexPart, encodeIndexPart, IndexPartError, INDEX_PART_NAME } from "../store/index_snapshot.js";
 import { CorpusWarmer, type WarmOptions, type WarmResult } from "../answer/corpus_warmer.js";
 import type { BodySource, ServeStep } from "../answer/types.js";
+import { bodiesNow, type BodyNow } from "../answer/bodies_now.js";
 import type { RankRetriever } from "../answer/answer_layer.js";
 import type { RerankingRankRetriever } from "../rerank/reranking_select.js";
 import { composeLeverStack, type LeverStackDeps } from "../tuning/lever_stack.js";
@@ -59,7 +60,7 @@ import { dirname, join as joinPath } from "node:path";
 import { ContentFingerprintIndex, contentFingerprint, fingerprintScope } from "../standing/content_fingerprint.js";
 import { surfaceStanding } from "../standing/surface.js";
 import type { StandingRecorder, StandingSurface } from "../standing/surface.js";
-import type { StandingRecallConfig } from "../standing/standing_answers.js";
+import type { StandingRecallConfig, EvidenceRef, StandingAnswer } from "../standing/standing_answers.js";
 import type { FingerprintScope } from "../standing/content_fingerprint.js";
 import type { LabelLookup } from "../rerank/reranking_retriever.js";
 import { parseLabel, sourceHash } from "../ingest/parse.js";
@@ -116,13 +117,14 @@ export interface OpenMemorySessionOptions {
   readonly standingLabelOf?: LabelLookup;
   readonly derivedStore?: {
     load?(): Promise<void>;
-    readonly ledgerSetAside?: { readonly file: string; readonly aside: string; readonly reason: string } | undefined;
+    readonly ledgerSetAside?: Omit<NonNullable<VersionStats["ledgerSetAside"]>, "note"> | undefined;
     readonly onSourceErased: (cellId: string) => void | Promise<void>;
-    readonly cascade?: (cellId: string) => Promise<{ readonly forgotten: readonly string[] }>;
+    readonly cascade?: (cellId: string, why?: string, at?: string) => Promise<{ readonly forgotten: readonly string[] }>;
     readonly lineageOf?: (cellId: string) => readonly string[] | undefined;
     readonly retirements?: () => ReadonlyMap<string, string>;
     list?(): Promise<readonly { readonly cellId: string; readonly sources: readonly { readonly cellId: string; readonly fingerprint?: string }[] }[]>;
     verify?(cellId: string): Promise<{ readonly status: string } | undefined>;
+    watchOrders?(watcher: (cellIds: readonly string[], erased: boolean) => void): () => void;
   };
   readonly derivedLineage?: {
     readonly lineageOf: (cellId: string) => readonly string[] | undefined;
@@ -160,6 +162,7 @@ export const checkRunBounds = { limitMs: CHECK_RUN_LIMIT_MS };
 export const HOST_RETRY_DELAY_MS = 1_000;
 export const HOST_PHASE_MS = 2_000;
 const hostPhaseMs = (): number => Math.min(HOST_PHASE_MS, checkRunBounds.limitMs);
+const CLOSE_LANDING_MS = 500;
 
 const LEGACY_ABSENCES = { prefix: "absences.", suffix: ".json" } as const;
 
@@ -167,6 +170,7 @@ const MAX_REFRESH_TIMER_MS = 2_147_483_647;
 
 export interface StandingSessionStore extends StandingRecorder {
   readonly purge: (cellId: string) => void | Promise<void>;
+  readonly purgeWhere?: (drop: (answer: StandingAnswer) => boolean) => void | Promise<void>;
 }
 
 interface StandingWiring {
@@ -175,6 +179,9 @@ interface StandingWiring {
   readonly fence: WriteFence;
   readonly scope: FingerprintScope;
   readonly hides: (cellId: string) => { readonly missing: boolean; readonly derivedRefused: boolean };
+  readonly provisional: () => boolean;
+  readonly unjudgeable: (cellId: string, recorded: EvidenceRef) => boolean;
+  readonly versionOf: (cellId: string, fingerprint: string) => string | undefined;
 }
 
 export interface WorkstreamOptions {
@@ -411,8 +418,8 @@ export interface VersionStats {
     readonly verifyFailed: number;
   };
   readonly derivedIds?: DerivedIdsStatus;
-  readonly summaries?: { readonly checks: number; readonly hidden: number; readonly erased: number; readonly failed: number; readonly held: number; readonly missing: readonly { readonly original: string; readonly why: string }[]; readonly lastFailure?: string; readonly notRun?: string; readonly observedErased?: number };
-  readonly ledgerSetAside?: { readonly file: string; readonly aside: string; readonly reason: string; readonly note: string };
+  readonly summaries?: { readonly checks: number; readonly hidden: number; readonly erased: number; readonly failed: number; readonly stillHeld?: number; readonly held: number; readonly missing: readonly { readonly original: string; readonly why: string }[]; readonly lastFailure?: string; readonly notRun?: string; readonly observedErased?: number };
+  readonly ledgerSetAside?: { readonly file: string; readonly aside: string; readonly reason: string; readonly read?: number; readonly carried?: number; readonly kept?: readonly { readonly file: string; readonly why: string }[]; readonly uncleared?: string; readonly note: string };
   readonly emptiedAtOpen?: { readonly atRest: number; readonly standing: number; readonly deleteFailures: number; readonly listFailed: boolean; readonly feedConfigured: boolean; readonly note: string };
   readonly listingFailure?: string;
   readonly feedRewrites: number;
@@ -431,7 +438,7 @@ export interface VersionStats {
   readonly rowsBlockedByErasedEntry: number;
   readonly evidenceTimeouts: number;
   readonly floorHolds?: { readonly held: Readonly<Record<FloorHold, number>>; readonly lifted: number; readonly refusedByListing: number };
-  readonly erasedRecord?: { readonly state: "absent" | "loaded" | "unreadable" | "restarted"; readonly reason?: string; readonly newerFormatLeftUntouched?: { readonly format: string; readonly erasuresNotPersisted: number }; readonly foreignTenantLeftUntouched?: { readonly erasuresNotPersisted: number }; readonly damagedLeftUntouched?: { readonly erasuresNotPersisted: number }; readonly legacyFixedName?: string; readonly complete: boolean; readonly cells: number; readonly named?: { readonly state: "kept" | "another account's" | "unknown" | "not decided"; readonly ids: number; readonly notKept: number }; readonly rebuilt?: "waiting" | "owed" | "written"; readonly refusedAtOpen: number; readonly refusedUnknown: number; readonly proofs: number; readonly saveFailures: number; readonly previewsRefused: number; readonly staleBodiesRefused: number; readonly indexReadsDropped: number };
+  readonly erasedRecord?: { readonly state: "absent" | "loaded" | "unreadable" | "restarted"; readonly reason?: string; readonly newerFormatLeftUntouched?: { readonly format: string; readonly erasuresNotPersisted: number }; readonly foreignTenantLeftUntouched?: { readonly erasuresNotPersisted: number }; readonly damagedLeftUntouched?: { readonly erasuresNotPersisted: number }; readonly legacyFixedName?: string; readonly complete: boolean; readonly cells: number; readonly named?: { readonly state: "kept" | "another account's" | "unknown" | "not decided"; readonly ids: number; readonly notKept: number; readonly absent?: number; readonly absentNotKept?: number }; readonly rebuilt?: "waiting" | "owed" | "written"; readonly refusedAtOpen: number; readonly refusedUnknown: number; readonly proofs: number; readonly saveFailures: number; readonly previewsRefused: number; readonly staleBodiesRefused: number; readonly indexReadsDropped: number };
   readonly evidenceReads: number;
   readonly evidenceMs: number;
 }
@@ -442,6 +449,9 @@ function tieOfEntry(e: IndexEntry): VersionTie {
 
 export type UnconfirmedOwnWhy = "notReadYet" | "reading" | "notFound" | "noAnswer" | "noServedBy" | "replica" | "anotherVersion" | "noReadById";
 const UNCONFIRMED_OWN_WHY: readonly UnconfirmedOwnWhy[] = ["notReadYet", "reading", "notFound", "noAnswer", "noServedBy", "replica", "anotherVersion", "noReadById"];
+const HIDDEN_BY_ANSWER: ReadonlySet<string> = new Set(["notFound", "anotherVersion"]);
+const OWN_REASKS_PER_CHECK = 20;
+const OWN_READ_FAILURES_STOP = 3;
 
 interface VersionKeeperDeps {
   readonly floors: VersionFloors;
@@ -475,6 +485,8 @@ export const MAX_EVIDENCE_READS_PER_PASS = 8;
 export const EVIDENCE_BUDGET_MS = 2_000;
 export const OPEN_TEXTS_BOUND_MS = 2_000;
 export const TEXT_READ_TIMEOUT_MS = 5_000;
+const MISSED_ASK_MS = 60_000;
+const MISSED_AT_ONCE = 4;
 export const TEXT_READS_AT_ONCE = 8;
 export const RETRY_MAX_PASSES = 64;
 
@@ -565,6 +577,7 @@ class VersionKeeper implements VersionView {
   private namedState: "kept" | "another account's" | "unknown" | undefined;
   private namedRebuilt: "no" | "this pass" | "earlier" = "no";
   listRefused = false;
+  private listFailing = false;
   feedRewritesOf: () => number = () => 0;
   emptiedAtOpen: { atRest: number; standing: number; deleteFailures: number; listFailed: boolean; feedConfigured: boolean; note: string } | undefined;
   atRestAtOpen: AtRestReconcile | undefined;
@@ -575,12 +588,15 @@ class VersionKeeper implements VersionView {
   private readonly unconfirmed = new Map<string, UnconfirmedOwnWhy>();
   private readonly confirmedOwn = new Set<string>();
   private readonly confirming = new Set<string>();
+  private readonly recordHeld = new Set<string>();
+  private readonly askedOwn = new Set<string>();
+  private readonly failedOwn = new Set<string>();
+  private ownFailsInRow = 0;
+  private ownAnswered = false;
   private confirmQueue: string[] = [];
   private confirmWorkers = 0;
-  private confirmIdle: (() => void)[] = [];
   private unconfirmedEver = false;
   private unconfirmedEnded = false;
-  private heldAtOpen: string[] = [];
   private ownReadsMade = 0;
   private ownReadsStopped: string | undefined;
   private retryPlan: { readonly everyMs: number; readonly run: () => Promise<unknown> } | undefined;
@@ -828,24 +844,22 @@ class VersionKeeper implements VersionView {
   private closing = false;
   private passNow: { readonly attempt: PassAttempt; readonly end: (failure: Error | undefined) => void } | undefined;
 
-  beginClose(): void {
+  beginClose(until: number): void {
     this.closing = true;
     this.stopListingRetry();
     const p = this.passNow;
-    if (p !== undefined && p.attempt.listingOut) p.end(undefined);
+    if (p === undefined) return;
+    if (p.attempt.listingOut) return p.end(undefined);
+    const timer = setTimeout(() => p.end(undefined), Math.max(0, until - performance.now()));
+    void this.chain.finally(() => clearTimeout(timer));
   }
 
-  async settlePasses(): Promise<void> {
+  async settlePasses(until: number): Promise<void> {
     for (let c = this.chain; ; c = this.chain) {
       await c;
       if (c === this.chain) break;
     }
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const limit = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, checkRunBounds.limitMs);
-      timer.unref?.();
-    });
-    await Promise.race([this.movedWork, limit]).finally(() => clearTimeout(timer));
+    await settledBy(this.movedWork, until);
   }
 
   noteWithheldAtOpen(n: number): void {
@@ -871,6 +885,28 @@ class VersionKeeper implements VersionView {
     return now.length;
   }
 
+  async dropGone(cellIds: readonly string[]): Promise<void> {
+    await this.withholdMissing(cellIds, () => false);
+    for (const id of cellIds) this.copiesOwed.add(id);
+    const unfiled = this.d.warm.onErasedMany(cellIds).then(() => 0, () => cellIds.length);
+    for (const id of cellIds) {
+      this.d.labelOf.delete(id);
+      this.d.forgetStamp(id);
+      if (!this.d.floors.erasedRefuses(id)) this.rowOwed.add(id);
+    }
+    this.purgeFailures += await unfiled;
+    await this.dropOwedCopies();
+  }
+
+  private readonly copiesOwed = new Set<string>();
+  private async dropOwedCopies(): Promise<void> {
+    if (this.copiesOwed.size === 0) return;
+    const due = [...this.copiesOwed];
+    const failed = (await this.d.persistent?.evictAll(due).catch(() => new Set(due))) ?? new Set<string>();
+    for (const id of due) if (!failed.has(id)) this.copiesOwed.delete(id);
+    this.purgeFailures += failed.size;
+  }
+
   releaseListed(cellIds: readonly string[]): void {
     const f = this.d.floors;
     let changed = false;
@@ -887,6 +923,7 @@ class VersionKeeper implements VersionView {
       } catch {
       }
       if (this.d.listVersionsPage !== undefined && !this.listed.has(id)) continue;
+      this.copiesOwed.delete(id);
       if (f.release(id)) changed = true;
     }
     this.applyMoves(moved, out);
@@ -986,28 +1023,23 @@ class VersionKeeper implements VersionView {
     return this.d.erased.shutAfterClose();
   }
 
-  async holdUnconfirmedOwn(cellIds: Iterable<string>, atOpen = false): Promise<number> {
+  holdUnconfirmedOwn(cellIds: Iterable<string>): number {
     if (this.unconfirmedEnded || this.d.listVersionsPage === undefined) return 0;
     const now: string[] = [];
     for (const id of cellIds) {
-      if (this.unconfirmed.has(id) || this.confirmedOwn.has(id) || !this.ownBeforeListing(id)) continue;
+      if (!this.ownBeforeListing(id)) continue;
+      this.unconfirmedEver = true;
+      const damaged = this.d.erased.namedUnknown;
+      if ((!damaged && !this.d.erased.absentIds().has(id)) || this.unconfirmed.has(id) || this.confirmedOwn.has(id)) continue;
+      if (damaged) this.recordHeld.add(id);
       this.d.floors.holdUnconfirmed(id);
-      this.unconfirmed.set(id, this.d.readOwn === undefined || this.ownReadsStopped !== undefined ? "noReadById" : "notReadYet");
+      this.unconfirmed.set(id, !damaged ? "notFound" : this.d.readOwn === undefined || this.ownReadsStopped !== undefined ? "noReadById" : "notReadYet");
       now.push(id);
     }
     if (now.length === 0) return 0;
-    this.unconfirmedEver = true;
     this.d.retriever.setUnconfirmed(this.unconfirmed.keys());
     for (const id of now) this.d.bodies.evict(id);
-    if (atOpen) this.heldAtOpen.push(...now);
-    else this.purgeFailures += (await this.d.persistent?.evictAll(now).catch(() => new Set(now)))?.size ?? 0;
     return now.length;
-  }
-
-  async evictHeldAtOpen(trusted: boolean): Promise<void> {
-    const ids = this.heldAtOpen;
-    this.heldAtOpen = [];
-    if (trusted && ids.length > 0) this.purgeFailures += (await this.d.persistent?.evictAll(ids).catch(() => new Set(ids)))?.size ?? 0;
   }
 
   private ownBeforeListing(id: string): boolean {
@@ -1019,43 +1051,62 @@ class VersionKeeper implements VersionView {
     return rec.namedIds().has(id);
   }
 
-  confirmOwn(): Promise<void> {
+  confirmOwn(): void {
     const read = this.d.readOwn;
-    if (this.unconfirmedEnded || this.closing || read === undefined || this.ownReadsStopped !== undefined) return Promise.resolve();
+    if (this.unconfirmedEnded || this.closing || read === undefined || this.ownReadsStopped !== undefined) return;
+    this.ownFailsInRow = 0;
+    this.ownAnswered = false;
     const queued = new Set(this.confirmQueue);
-    for (const id of this.unconfirmed.keys()) if (this.view.has(id) && !this.confirming.has(id) && !queued.has(id)) this.confirmQueue.push(id);
+    const ask = (id: string): void => {
+      if (!this.view.has(id) || this.confirming.has(id) || queued.has(id)) return;
+      queued.add(id);
+      this.confirmQueue.push(id);
+    };
+    const failed = [...this.failedOwn].filter((id) => this.view.has(id) && !this.d.floors.erasedRefuses(id));
+    const hidden = [...this.unconfirmed].filter(([, why]) => HIDDEN_BY_ANSWER.has(why)).map(([id]) => id);
+    const again = hidden.slice(0, OWN_REASKS_PER_CHECK - Math.min(failed.length, OWN_REASKS_PER_CHECK / 2));
+    for (const id of again) ask(id);
+    for (const id of this.view.keys()) if (!this.askedOwn.has(id) && !this.failedOwn.has(id) && !this.confirmedOwn.has(id) && !this.d.floors.erasedRefuses(id) && this.ownBeforeListing(id)) ask(id);
+    for (const id of failed.slice(0, OWN_REASKS_PER_CHECK - again.length)) ask(id);
+    this.startOwnReads(read);
+  }
+
+  private startOwnReads(read: NonNullable<VersionKeeperDeps["readOwn"]>): void {
+    const most = this.ownAnswered ? TEXT_READS_AT_ONCE : OWN_READ_FAILURES_STOP;
     inFreshScope({}, () => {
-      while (this.confirmWorkers < TEXT_READS_AT_ONCE && this.confirmQueue.length > 0) {
+      while (this.confirmWorkers < most && this.confirmQueue.length > 0) {
         this.confirmWorkers++;
         void this.confirmWorker(read);
       }
     });
-    if (this.confirmWorkers === 0) return Promise.resolve();
-    return new Promise<void>((resolve) => this.confirmIdle.push(resolve));
   }
 
   private async confirmWorker(read: NonNullable<VersionKeeperDeps["readOwn"]>): Promise<void> {
     try {
       for (let id = this.confirmQueue.shift(); id !== undefined; id = this.confirmQueue.shift()) {
         if (this.unconfirmedEnded || this.closing || this.ownReadsStopped !== undefined) break;
-        if (!this.unconfirmed.has(id) || !this.view.has(id) || this.confirming.has(id)) continue;
+        if (!this.view.has(id) || this.confirming.has(id) || this.d.floors.erasedRefuses(id)) continue;
+        if (this.askedOwn.has(id) && !HIDDEN_BY_ANSWER.has(this.unconfirmed.get(id) ?? "reading")) continue;
         await this.confirmOne(id, read);
       }
     } finally {
       this.confirmWorkers--;
       if (this.confirmWorkers === 0) {
         if (this.unconfirmedEnded || this.closing || this.ownReadsStopped !== undefined) this.confirmQueue = [];
-        const idle = this.confirmIdle;
-        this.confirmIdle = [];
-        for (const resolve of idle) resolve();
+        if (!this.closing) void this.d.erased.flush().catch(() => {});
       }
     }
   }
 
   private async confirmOne(id: string, read: NonNullable<VersionKeeperDeps["readOwn"]>): Promise<void> {
     this.confirming.add(id);
-    this.unconfirmed.set(id, "reading");
+    const held = this.unconfirmed.get(id);
+    if (held !== undefined) {
+      this.unconfirmed.delete(id);
+      this.unconfirmed.set(id, HIDDEN_BY_ANSWER.has(held) ? held : "reading");
+    }
     this.ownReadsMade++;
+    this.byIdAskedAt.set(id, performance.now());
     const stamp = this.d.floors.stamp();
     let answered: Promise<void>;
     try {
@@ -1074,23 +1125,47 @@ class VersionKeeper implements VersionView {
     });
     try {
       const r = await Promise.race([answered.then(() => "answered" as const), late]);
-      if (r === "late" && this.unconfirmed.get(id) === "reading") this.unconfirmed.set(id, "noAnswer");
+      if (r === "late") this.ownReadFailed(id);
     } finally {
       clearTimeout(timer);
       this.confirming.delete(id);
     }
   }
 
-  private applyOwnRead(id: string, a: { readonly found: OwnCellRead | null; readonly servedBy?: string }, stamp: number): void {
-    if (this.unconfirmedEnded || this.closing || !this.unconfirmed.has(id)) return;
+  private applyOwnRead(id: string, a: { readonly found: OwnCellRead | null; readonly servedBy?: string }, stamp: number, missed = false): void {
+    if ((this.unconfirmedEnded && !missed) || this.closing) return;
+    this.ownFailsInRow = 0;
+    this.askedOwn.add(id);
+    this.failedOwn.delete(id);
+    if (!missed && !this.ownAnswered && this.d.readOwn !== undefined) {
+      this.ownAnswered = true;
+      this.startOwnReads(this.d.readOwn);
+    }
     const why = this.ownReadVerdict(id, a, stamp);
-    if (why !== undefined) {
+    if (why === "notFound") this.d.erased.noteAnswer([id], false);
+    const held = this.unconfirmed.get(id);
+    if (why !== undefined && HIDDEN_BY_ANSWER.has(why)) {
+      if (held === undefined) {
+        this.d.floors.holdUnconfirmed(id);
+        this.d.bodies.evict(id);
+      }
       this.unconfirmed.set(id, why);
+      if (held === undefined) this.d.retriever.setUnconfirmed(this.unconfirmed.keys());
+      return;
+    }
+    if (held === undefined) {
+      if (why === undefined) this.confirmedOwn.add(id);
+      return;
+    }
+    if (why !== undefined && !(why === "noServedBy" && HIDDEN_BY_ANSWER.has(held) && !this.recordHeld.has(id))) {
+      if (!HIDDEN_BY_ANSWER.has(held) || this.recordHeld.has(id)) this.unconfirmed.set(id, why);
       return;
     }
     const found = a.found!;
     this.unconfirmed.delete(id);
-    this.confirmedOwn.add(id);
+    this.recordHeld.delete(id);
+    if (why === undefined) this.confirmedOwn.add(id);
+    this.d.erased.noteAnswer([id], true);
     this.d.floors.dropUnconfirmed(id);
     this.d.floors.observe(id, found.seq, found.commitment);
     this.d.retriever.confirmUnconfirmed(id);
@@ -1101,8 +1176,7 @@ class VersionKeeper implements VersionView {
 
   private ownReadVerdict(id: string, a: { readonly found: OwnCellRead | null; readonly servedBy?: string } | null | undefined, stamp: number): UnconfirmedOwnWhy | undefined {
     if (a === null || a === undefined || typeof a !== "object") return "noAnswer";
-    if (a.servedBy === undefined) return "noServedBy";
-    if (a.servedBy !== "origin") return "replica";
+    if (a.servedBy !== undefined && a.servedBy !== "origin") return "replica";
     const found = a.found;
     if (found === null || found === undefined) return "notFound";
     if (found.cellId !== id || typeof found.plaintext !== "string") return "noAnswer";
@@ -1111,7 +1185,8 @@ class VersionKeeper implements VersionView {
     if (tie === undefined || f.erasedRefuses(id) || f.erasedAfter(id, stamp)) return "notReadYet";
     const derive = this.d.labelOfBody ?? ((p: string): string => p.slice(0, 120));
     try {
-      return sourceHash(derive(found.plaintext)) === tie.labelHash ? undefined : "anotherVersion";
+      if (sourceHash(derive(found.plaintext)) === tie.labelHash) return a.servedBy === undefined ? "noServedBy" : undefined;
+      return this.d.labelOfBody !== undefined || this.recordHeld.has(id) ? "anotherVersion" : "noServedBy";
     } catch {
       return "anotherVersion";
     }
@@ -1121,24 +1196,61 @@ class VersionKeeper implements VersionView {
     if (e instanceof IgnoredParameterError) {
       this.ownReadsStopped ??= `${e.parameter} was not applied: ${e.message}`;
       this.confirmQueue = [];
-      for (const k of this.unconfirmed.keys()) this.unconfirmed.set(k, "noReadById");
+      for (const [k, why] of this.unconfirmed) if (!HIDDEN_BY_ANSWER.has(why)) this.unconfirmed.set(k, "noReadById");
       return;
     }
-    if (!this.unconfirmedEnded && !this.closing && this.unconfirmed.has(id)) this.unconfirmed.set(id, "noAnswer");
+    if (!this.unconfirmedEnded && !this.closing) this.ownReadFailed(id);
+  }
+
+  private ownReadFailed(id: string): void {
+    if (this.unconfirmed.get(id) === "reading") this.unconfirmed.set(id, "noAnswer");
+    if (!this.askedOwn.has(id) && !HIDDEN_BY_ANSWER.has(this.unconfirmed.get(id) ?? "")) {
+      this.failedOwn.delete(id);
+      this.failedOwn.add(id);
+    }
+    if (++this.ownFailsInRow >= OWN_READ_FAILURES_STOP) this.confirmQueue = [];
   }
 
   endUnconfirmed(): void {
-    if (this.unconfirmedEnded) return;
-    this.unconfirmedEnded = true;
-    this.stopListingRetry();
-    this.confirmQueue = [];
+    if (!this.unconfirmedEnded) {
+      this.unconfirmedEnded = true;
+      this.stopListingRetry();
+      this.confirmQueue = [];
+    }
     const f = this.d.floors;
     const held = f.unconfirmed();
     if (held.length === 0 && this.unconfirmed.size === 0) return;
     for (const id of held) f.dropUnconfirmed(id);
     this.unconfirmed.clear();
+    this.recordHeld.clear();
+    this.failedOwn.clear();
     this.d.retriever.setUnconfirmed([]);
     this.d.source.invalidate();
+  }
+
+  heardById(notFound: readonly string[], found: readonly string[]): void {
+    if (this.closing) return;
+    let changed = false;
+    for (const id of notFound) {
+      if (!this.view.has(id) || this.d.readsCurrent(id) || this.d.floors.erasedRefuses(id)) continue;
+      this.d.erased.noteAnswer([id], false);
+      if (!this.unconfirmed.has(id)) {
+        this.d.floors.holdUnconfirmed(id);
+        this.d.bodies.evict(id);
+        changed = true;
+      }
+      this.unconfirmed.set(id, "notFound");
+    }
+    for (const id of found) {
+      if (this.unconfirmed.get(id) !== "notFound" || this.recordHeld.has(id)) continue;
+      this.unconfirmed.delete(id);
+      this.d.erased.noteAnswer([id], true);
+      this.d.floors.dropUnconfirmed(id);
+      this.d.retriever.confirmUnconfirmed(id);
+      this.d.source.invalidate();
+    }
+    if (changed) this.d.retriever.setUnconfirmed(this.unconfirmed.keys());
+    if (notFound.length + found.length > 0) void this.d.erased.flush().catch(() => {});
   }
 
   private unconfirmedStats(): NonNullable<VersionStats["unconfirmedOwn"]> {
@@ -1210,8 +1322,7 @@ class VersionKeeper implements VersionView {
     await this.movedWork;
     if (attempt.abandoned) return;
     if (!this.unconfirmedEnded && this.d.listVersionsPage !== undefined) {
-      await this.holdUnconfirmedOwn([...listed.keys()].filter((id) => !f.erasedRefuses(id)));
-      if (attempt.abandoned) return;
+      this.holdUnconfirmedOwn([...listed.keys()].filter((id) => !f.erasedRefuses(id)));
     }
     if (this.onPass !== undefined) this.joinMovedWork(this.onPass());
     for (const id of this.erasedTie.keys()) if (!listed.has(id) && f.erasedRefuses(id)) this.goneSince.add(id);
@@ -1252,10 +1363,15 @@ class VersionKeeper implements VersionView {
         this.d.bodies.evict(id);
         evicted.push(id);
       }
-      if (evicted.length > 0) this.purgeFailures += (await this.d.persistent?.evictAll(evicted).catch(() => new Set(evicted)))?.size ?? 0;
+      if (evicted.length > 0) {
+        this.d.retriever.setListingWithheld(f.withheld());
+        this.d.source.invalidate();
+        this.purgeFailures += (await this.d.persistent?.evictAll(evicted).catch(() => new Set(evicted)))?.size ?? 0;
+      }
       if (attempt.abandoned) return;
       for (const id of f.withheld()) {
         if (!this.listed.has(id) || !f.release(id)) continue;
+        this.copiesOwed.delete(id);
         this.listingReleased++;
         changed = true;
       }
@@ -1282,7 +1398,7 @@ class VersionKeeper implements VersionView {
       }
       this.endUnconfirmed();
     } else if (listingConfigured && !this.unconfirmedEnded) {
-      if (!this.retryPassOut) void this.confirmOwn();
+      if (!this.retryPassOut) this.confirmOwn();
     }
     if (listingConfigured) {
       const decide: string[] = [];
@@ -1298,6 +1414,8 @@ class VersionKeeper implements VersionView {
       }
       if (attempt.abandoned) return;
     }
+    await this.dropOwedCopies();
+    if (attempt.abandoned) return;
     if (this.onListed !== undefined && !(this.retryPassOut && !listedNow)) {
       await this.onListed(raw, listedNow).catch(() => {
         this.purgeFailures++;
@@ -1475,6 +1593,55 @@ class VersionKeeper implements VersionView {
     return this.listed.get(cellId);
   }
 
+  copyStands(cellId: string): boolean {
+    if (this.recallUnanswered(cellId)) return true;
+    if (this.d.listVersionsPage === undefined || this.d.readsCurrent(cellId)) return false;
+    return (this.listedAt === undefined || this.listFailing) && this.ownKnown(cellId);
+  }
+
+  ownKnown(cellId: string): boolean {
+    return this.listedAt === undefined ? this.ownBeforeListing(cellId) : this.isNamed(cellId);
+  }
+
+  askMissed(id: string): void {
+    if (this.d.readOwn === undefined || this.closing || this.askedLately(id)) return;
+    this.missedDue.add(id);
+    for (; this.missedAsking < MISSED_AT_ONCE && this.missedDue.size > 0; this.missedAsking++) void this.askMissedDue().finally(() => this.missedAsking--);
+  }
+  private askedLately(id: string): boolean {
+    return performance.now() - (this.byIdAskedAt.get(id) ?? Number.NEGATIVE_INFINITY) < MISSED_ASK_MS;
+  }
+  private async askMissedDue(): Promise<void> {
+    for (const id of this.missedDue) {
+      this.missedDue.delete(id);
+      if (this.recallUnanswered(id) || this.ownReadsStopped !== undefined || this.closing || this.askedLately(id)) continue;
+      this.byIdAskedAt.set(id, performance.now());
+      const stamp = this.d.floors.stamp();
+      const listedThen = this.listedAt;
+      try {
+        const read = Promise.resolve(this.d.readOwn!(id));
+        if (!(await settledBy(read, performance.now() + MISSED_ASK_MS))) continue;
+        const a = await read;
+        if (this.listedAt === listedThen) this.applyOwnRead(id, a, stamp, true);
+      } catch (e) {
+        if (e instanceof IgnoredParameterError) this.applyOwnFailure(id, e);
+      }
+    }
+  }
+  private readonly missedDue = new Set<string>();
+  private missedAsking = 0;
+  private readonly byIdAskedAt = new Map<string, number>();
+
+  recallUnanswered(cellId: string): boolean {
+    if (this.d.readsCurrent(cellId)) return false;
+    const failed = this.d.source.recallFailing(cellId);
+    return failed !== undefined && !(this.listedAt !== undefined && this.listedAt > failed.at);
+  }
+
+  get everListed(): boolean {
+    return this.listedAt !== undefined;
+  }
+
   listedFloorVersion(cellId: string): ListedFloorVersion | undefined {
     const v = this.listed.get(cellId);
     return v === undefined ? undefined : { seq: v.seq, commitment: v.commitment, stamp: this.listedStamp };
@@ -1529,11 +1696,14 @@ class VersionKeeper implements VersionView {
     } catch (e) {
       if (attempt?.abandoned === true) return false;
       this.listingFailures++;
+      this.listFailing = true;
+      if (this.unconfirmedEnded) for (const id of this.unconfirmed.keys()) this.askMissed(id);
       this.listingFailure = (e as Error).message;
       this.listRefused = refusedBySaihm(e);
       return false;
     }
     this.listed = listed;
+    this.listFailing = false;
     this.listRefused = false;
     for (const id of listed.keys()) this.named.add(id);
     this.keepNamed(listed);
@@ -1552,9 +1722,11 @@ class VersionKeeper implements VersionView {
     }
     if (this.namedState === "another account's") return;
     const added = rec.nameListed(listed.keys(), this.d.identity);
+    const back = rec.noteAnswer([...rec.absentIds()].filter((id) => listed.has(id)), true);
+    const gone = rec.noteAnswer([...this.view.keys()].filter((id) => !listed.has(id)), false);
     const rebuilt = (this.namedState === "unknown" || this.namedRebuilt !== "no") && rec.rebuildFromListing([...this.view.keys()].filter((id) => !listed.has(id) && !this.d.readsCurrent(id)));
     if (rebuilt && this.namedState === "unknown" && this.namedRebuilt === "no") this.namedRebuilt = "this pass";
-    if (added > 0 || rebuilt) void rec.flush().catch(() => {});
+    if (added > 0 || rebuilt || back || gone) void rec.flush().catch(() => {});
   }
 
   isNamed(cellId: string): boolean {
@@ -1644,7 +1816,11 @@ class VersionKeeper implements VersionView {
         ...(this.d.erased.legacy !== undefined ? { legacyFixedName: this.d.erased.legacy } : {}),
         complete: this.d.erased.complete,
         cells: this.d.erased.cellCount,
-        named: { state: this.namedState ?? "not decided", ids: this.d.erased.namedIds().size, notKept: this.d.erased.namedNotKept },
+        named: {
+          state: this.namedState ?? "not decided", ids: this.d.erased.namedIds().size, notKept: this.d.erased.namedNotKept,
+          ...(this.d.erased.absentIds().size > 0 ? { absent: this.d.erased.absentIds().size } : {}),
+          ...(this.d.erased.absentNotKept > 0 ? { absentNotKept: this.d.erased.absentNotKept } : {}),
+        },
         ...(this.d.erased.rebuild !== undefined ? { rebuilt: this.d.erased.rebuild } : {}),
         refusedAtOpen: this.refusedAtOpen,
         refusedUnknown: [...this.refusedUnknown].filter((id) => this.rowOwed.has(id)).length,
@@ -1681,6 +1857,7 @@ export class MemorySession {
   private closing = false;
   private readonly closeAbort = new AbortController();
   private readonly warmTakes = new Set<Promise<unknown>>();
+  private readonly takesAbort = new AbortController();
   private changeUnwired: ChangeFeedStatus | undefined;
   private ownReads: OwnCellBodySource | undefined;
   private ownReadsOff = "not wired";
@@ -1890,13 +2067,13 @@ export class MemorySession {
       );
     }
     if (this.closing) throw new Error(STANDING_AFTER_CLOSE);
-    const { store, index, hides } = this.standingWiring;
+    const { store, index, hides, versionOf } = this.standingWiring;
     const recorder: StandingRecorder = {
       snapshot: () => store.snapshot(),
       record: (answer) => (this.closing ? Promise.reject(new Error(STANDING_AFTER_CLOSE)) : store.record(answer)),
       ...(store.load !== undefined ? { load: () => store.load!() } : {}),
     };
-    const out = await surfaceStanding(question, retrievedCellIds, { store: recorder, index }, nowEpochMs, cfg);
+    const out = await surfaceStanding(question, retrievedCellIds, { store: recorder, index, versionOf }, nowEpochMs, cfg);
     const shown: (typeof out.candidates)[number][] = [];
     for (const c of out.candidates) {
       let missing = false;
@@ -1946,7 +2123,7 @@ export class MemorySession {
   }
 
   proactiveInjector(
-    cfg: { budget?: InjectionBudget; deriveCue?: CueDeriver; relevanceFloor?: number; tokenEstimate?: TokenEstimate; onResult?: (result: InjectionResult) => void } = {},
+    cfg: { budget?: InjectionBudget; deriveCue?: CueDeriver; cueTimeMs?: number; relevanceFloor?: number; tokenEstimate?: TokenEstimate; onResult?: (result: InjectionResult) => void; bodyNow?: BodyNow } = {},
   ): ProactiveInjector {
     const audit = this.audit;
     const onResult =
@@ -1956,7 +2133,8 @@ export class MemorySession {
             audit.recordInjection(result);
             cfg.onResult?.(result);
           };
-    return new ProactiveInjector(this.answerRetriever, this.bodies, { ...cfg, ...(onResult !== undefined ? { onResult } : {}) });
+    const bodies = cfg.bodyNow === undefined ? this.bodies : bodiesNow(this.bodies, cfg.bodyNow);
+    return new ProactiveInjector(this.answerRetriever, bodies, { ...cfg, ...(onResult !== undefined ? { onResult } : {}) });
   }
 
   get auditTrail(): AuditTrail | undefined {
@@ -1987,6 +2165,7 @@ export class MemorySession {
       const why = [...byWhy].map(([w, ids]) => `; ${w}: ${ids.slice(0, 20).join(", ")}${ids.length > 20 ? ` and ${ids.length - 20} more` : ""}`).join("");
       feedNotes.push(`open: ${sm.hidden} summar${sm.hidden === 1 ? "y" : "ies"} hidden by SHM and still stored in SAIHM${why}${sm.held > 0 ? `; ${BRAKE_HELD}` : ""}`);
     }
+    if (sm?.stillHeld !== undefined) feedNotes.push(`open: SAIHM answered that it erased ${sm.stillHeld === 1 ? "a summary" : `${sm.stillHeld} summaries`} and still held ${sm.stillHeld === 1 ? "it" : "them"} at the last check: not served, and asked again, less and less often`);
     const newer = this.versions?.stats.erasedRecord?.newerFormatLeftUntouched;
     if (newer !== undefined) feedNotes.push(`the erased-entry record is a newer format's (${newer.format}): left untouched — ${newer.erasuresNotPersisted} erasure(s) learned in this session are not persisted to it, and the session runs fail closed (no row without proof)`);
     const damaged = this.versions?.stats.erasedRecord?.damagedLeftUntouched;
@@ -2423,7 +2602,7 @@ export class MemorySession {
     }
     const erasedBytes = this.versions?.erasedPayload();
     const parts = [{ name: INDEX_PART_NAME, bytes }, ...(erasedBytes !== undefined ? [{ name: ERASED_PART_NAME, bytes: erasedBytes }] : [])];
-    const taking = takeSnapshot(w.client, { agentIdHash: w.identity, coversThrough, createdAt: new Date().toISOString(), parts });
+    const taking = takeSnapshot(w.client, { agentIdHash: w.identity, coversThrough, createdAt: new Date().toISOString(), parts, signal: this.takesAbort.signal });
     this.warmTakes.add(taking);
     const out = await taking.finally(() => this.warmTakes.delete(taking));
     this.lastWarmTake = out;
@@ -2481,15 +2660,25 @@ export class MemorySession {
     this.versions = keeper;
   }
 
-  private ruleWork: { readonly done: Promise<void>; readonly stop: () => Promise<void> } | undefined;
+  private ruleWork: { readonly done: Promise<void>; readonly stop: (until: number) => Promise<void> } | undefined;
 
-  _attachRuleWork(work: { readonly done: Promise<void>; readonly stop: () => Promise<void> }): void {
+  _attachRuleWork(work: { readonly done: Promise<void>; readonly stop: (until: number) => Promise<void> }): void {
     this.ruleWork = work;
   }
+
+  _attachCascades(cascades: { readonly settled: (until: number) => Promise<void>; readonly shut: (until: number) => Promise<void> }): void {
+    this.cascades = cascades;
+  }
+  private cascades: { readonly settled: (until: number) => Promise<void>; readonly shut: (until: number) => Promise<void> } | undefined;
 
   private hostOwedClose: (() => Promise<void>) | undefined;
   private hostOwedShut: (() => Promise<void>) | undefined;
   private hostOwedBegin: (() => void) | undefined;
+
+  private stopOrders: (() => void) | undefined;
+  _attachOrders(stop: () => void): void {
+    this.stopOrders = stop;
+  }
 
   _attachHostOwed(close: () => Promise<void>, shut?: () => Promise<void>, begin?: () => void): void {
     this.hostOwedClose = close;
@@ -2833,6 +3022,7 @@ export class MemorySession {
 
   private chainRunNow: ChainRunMark | undefined;
   private reconcileQueued = false;
+  private chainCut = false;
 
   private chainRun<T>(fn: () => Promise<T>): Promise<T> {
     const mark: ChainRunMark = { failed: false };
@@ -2873,7 +3063,9 @@ export class MemorySession {
   }
 
   private async runReconcile(cfg: ResolvedReconcile): Promise<ReconcileSummary> {
+    if (this.chainCut) return reconcileCut();
     const listedCandidates = await cfg.candidates();
+    if (this.chainCut) return reconcileCut();
     const seenIds = new Set<string>();
     const all = listedCandidates.filter((c) => (seenIds.has(c.cellId) ? false : (seenIds.add(c.cellId), true)));
     const held = all.filter((c) => this.retriever.holds(c.cellId));
@@ -2890,10 +3082,12 @@ export class MemorySession {
     } catch {
       entries = undefined;
     }
+    if (this.chainCut) return reconcileCut();
     let listingComplete = false;
     if (entries === undefined && cfg.listing && cfg.substrate.listVersionsPage !== undefined) {
       const substrate = cfg.substrate;
-      const listing = await collectListing((after) => substrate.listVersionsPage!(after));
+      const listing = await collectListing((after) => (this.chainCut ? Promise.reject(new Error("the session is closed")) : substrate.listVersionsPage!(after)));
+      if (this.chainCut) return reconcileCut();
       if (listing.complete) {
         listingComplete = true;
         method = "listing";
@@ -2925,6 +3119,7 @@ export class MemorySession {
         } catch (e) {
           r = { ok: false, reason: e instanceof Error ? e.message : String(e) };
         }
+        if (this.chainCut) return reconcileCut();
         decisions.push(decideFromProbe(c, r));
       }
     }
@@ -2986,9 +3181,11 @@ export class MemorySession {
 
   private async runClose(): Promise<void> {
     this.hostOwedBegin?.();
+    const until = performance.now() + hostPhaseMs() + CLOSE_LANDING_MS;
     this.stopIndexRefresh();
+    this.stopOrders?.();
     this.closing = true;
-    this.versions?.beginClose();
+    this.versions?.beginClose(until);
     this.retriever.fence();
     this.bodies.fence();
     this.persistent?.fence();
@@ -2998,29 +3195,36 @@ export class MemorySession {
     this.watcher = undefined;
     this.feedWatcher?.close();
     this.changeFollower?.close();
-    await this.changeFollower?.settled();
+    if (this.changeFollower !== undefined) await settledBy(this.changeFollower.settled(), until);
     await this.settleCheckRuns();
     const feedClose = this.feedClose;
     await settledUnlessStalled(this.feedWatcher?.settled() ?? Promise.resolve(), () => feedClose?.progressAt ?? 0);
     await indexWatcher?.settled();
     await this.refreshRun;
-    const chainUntil = performance.now() + Math.max(checkRunBounds.limitMs, HOST_PHASE_MS);
     for (let chain = this.reconcileChain; ; chain = this.reconcileChain) {
-      if (!(await settledBy(chain, chainUntil))) break;
+      if (!(await settledBy(chain, until))) {
+        this.chainCut = true;
+        break;
+      }
       if (chain === this.reconcileChain) break;
     }
     const ruleWork = this.ruleWork;
     if (ruleWork !== undefined) {
-      await boundedByLimit(ruleWork.done);
-      await ruleWork.stop();
+      await settledBy(ruleWork.done, until);
+      await ruleWork.stop(until);
     }
     await this.hostOwedClose?.();
-    await this.versions?.settlePasses();
+    await this.versions?.settlePasses(until);
+    await this.cascades?.settled(until);
     this.closed = true;
     await Promise.allSettled([...this.withheldSaves]);
-    await boundedByLimit(Promise.allSettled([...this.warmTakes]));
+    if (!(await settledBy(Promise.allSettled([...this.warmTakes]), until - CLOSE_LANDING_MS))) {
+      this.takesAbort.abort();
+      await settledBy(Promise.allSettled([...this.warmTakes]), Math.max(until, performance.now() + CLOSE_LANDING_MS / 2));
+    }
     await this.standingWiring?.fence.settle();
     await this.feedClose?.fence.settle();
+    await this.cascades?.shut(until);
     await this.hostOwedShut?.();
     await this.persistent?.settleWrites();
     await this.warm.shutDisk();
@@ -3065,8 +3269,11 @@ export class MemorySession {
     const everyMs = plan.everyMs;
     const listedOf = (cellId: string): { readonly seq: string | null; readonly commitment: string } | undefined => this.versions?.listedVersionWithin(cellId, 2 * everyMs);
     const persistent = this.persistent;
-    persistent?.boundUnstated({ ms: plan.everyMs, listedOf });
-    this.bodies.boundUnstated({ ms: plan.everyMs, listedOf, ...(persistent !== undefined ? { heldSince: (b: RecalledBody) => persistent.fetchedAtOfServed(b) } : {}) });
+    const stands = (cellId: string): boolean => this.versions?.copyStands(cellId) === true;
+    const out = (cellId: string): boolean => this.versions?.recallUnanswered(cellId) === true;
+    const missed = (cellId: string): void => this.versions?.askMissed(cellId);
+    persistent?.boundUnstated({ ms: plan.everyMs, listedOf, stands, out, missed });
+    this.bodies.boundUnstated({ ms: plan.everyMs, listedOf, stands, out, missed, ...(persistent !== undefined ? { heldSince: (b: RecalledBody) => persistent.fetchedAtOfServed(b) } : {}) });
     this.versions?.armListingRetry(plan.everyMs, () => this.checkErasuresThen(true));
     return this;
   }
@@ -3277,6 +3484,10 @@ function reconcileNotRun(): ReconcileSummary {
   };
 }
 
+function reconcileCut(): ReconcileSummary {
+  return { ...reconcileNotRun(), notes: ["NOT FINISHED: the session closed before this run had its answers — nothing of it was applied or written; the next reconcile() reads them again"] };
+}
+
 function inPullWait(hooks: ChangeFeedHooks): ChangeFeedHooks {
   const out: Record<string, unknown> = {};
   for (const [key, f] of Object.entries(hooks)) {
@@ -3291,12 +3502,16 @@ function entitlementSource(opts: OpenMemorySessionOptions): SubscriptionSource |
   return typeof port.status === "function" ? (opts.port as unknown as SubscriptionSource) : undefined;
 }
 
+const WRITE_STALL_MS = 4_000;
 class WriteFence {
   private shut = false;
   get isShut(): boolean {
     return this.shut;
   }
   private readonly inFlight = new Set<Promise<unknown>>();
+  private movedAt = 0;
+  private readonly oneEnded: (() => void)[] = [];
+  over = false;
   refused = 0;
   run<T>(op: () => Promise<T>): Promise<T> {
     if (this.shut) {
@@ -3307,13 +3522,23 @@ class WriteFence {
     this.inFlight.add(p);
     const done = (): void => {
       this.inFlight.delete(p);
+      this.beat();
+      for (const heard of this.oneEnded.splice(0)) heard();
     };
     p.then(done, done);
     return p;
   }
-  async shutNow(): Promise<void> {
+  beat(): void {
+    this.movedAt = performance.now();
+  }
+  async shutNow(until = Infinity): Promise<void> {
     this.shut = true;
-    while (this.inFlight.size > 0) await Promise.allSettled([...this.inFlight]);
+    while (this.inFlight.size > 0) {
+      const left = Math.max(until, this.movedAt + WRITE_STALL_MS) - performance.now();
+      if (left <= 0) break;
+      await settledBy(new Promise<void>((resolve) => this.oneEnded.push(resolve)), performance.now() + Math.min(left, 2 ** 30));
+    }
+    this.over = true;
   }
   async settle(): Promise<void> {
     for (;;) {
@@ -3384,15 +3609,27 @@ function boundedInStep(s: DerivedStoreWiring): DerivedStoreWiring {
   };
   const members: { readonly [K in keyof DerivedStoreWiring]-?: DerivedStoreWiring[K] | undefined } = {
     onSourceErased: (cellId) => call("onSourceErased", () => s.onSourceErased(cellId)),
-    cascade: s.cascade !== undefined ? (cellId: string) => call("cascade", () => s.cascade!(cellId)) : undefined,
+    cascade: s.cascade !== undefined ? (cellId: string, why?: string, at?: string) => call("cascade", () => s.cascade!(cellId, why, at)) : undefined,
+    keepsOrders: s.keepsOrders,
+    noteOrders: s.noteOrders !== undefined ? (cellIds: readonly string[]) => call("noteOrders", () => s.noteOrders!(cellIds)) : undefined,
     lineageOf: s.lineageOf !== undefined ? (cellId: string) => s.lineageOf!(cellId) : undefined,
     retirements: s.retirements !== undefined ? () => s.retirements!() : undefined,
     list: s.list !== undefined ? () => call("list", () => s.list!()) : undefined,
     verify: s.verify !== undefined ? (cellId: string) => call("verify", () => s.verify!(cellId)) : undefined,
     ruleCheck: s.ruleCheck !== undefined ? (input: RuleCheckInput) => call("ruleCheck", () => s.ruleCheck!(input)) : undefined,
     foundByMark: s.foundByMark !== undefined ? (index: readonly IndexEntry[]) => s.foundByMark!(index) : undefined,
+    watchOrders: s.watchOrders !== undefined ? (watcher: (cellIds: readonly string[], erased: boolean) => void) => s.watchOrders!(watcher) : undefined,
   };
   return Object.fromEntries(Object.entries(members).filter(([, f]) => f !== undefined)) as unknown as DerivedStoreWiring;
+}
+
+function versionOrder(a: string, b: string): "same" | "newer" | "older" | undefined {
+  const [sa, ca] = [a.slice(0, a.indexOf(":")), a.slice(a.indexOf(":") + 1)];
+  const [sb, cb] = [b.slice(0, b.indexOf(":")), b.slice(b.indexOf(":") + 1)];
+  const numbers = /^\d+$/.test(sa) && /^\d+$/.test(sb);
+  if (ca === cb && (!numbers || BigInt(sa) === BigInt(sb))) return "same";
+  if (!numbers || BigInt(sa) === BigInt(sb)) return undefined;
+  return BigInt(sa) > BigInt(sb) ? "newer" : "older";
 }
 
 async function releaseLocks(l: HeldLocks): Promise<void> {
@@ -3564,9 +3801,9 @@ class FiledLabels extends Map<string, string> {
   }
 }
 
-function erasedBeforeFailure(e: unknown): number {
+function erasedBeforeFailure(e: unknown): readonly string[] {
   const forgotten = (e as { readonly report?: { readonly forgotten?: unknown } } | null)?.report?.forgotten;
-  return Array.isArray(forgotten) ? forgotten.length : 0;
+  return Array.isArray(forgotten) ? (forgotten as string[]) : [];
 }
 
 async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: StateFilePlan, locks: HeldLocks | undefined, entitlement: Entitlement): Promise<MemorySession> {
@@ -3591,7 +3828,10 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
   }
   if (plan.changePosition !== undefined) stateFiles.changeFeedPosition = { path: plan.changePosition };
   const openReadBegan = performance.now();
+  const indexReadAt = new WeakMap<readonly IndexEntry[], number>();
+  const openReadAt = performance.now();
   const raw = await opts.port.readIndex();
+  indexReadAt.set(raw, openReadAt);
   const exclude = new Set<Namespace>(opts.excludeNamespaces ?? []);
   const entries =
     exclude.size === 0 ? raw : raw.filter((e) => !exclude.has(parseLabel(e.label).namespace));
@@ -3627,7 +3867,8 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
   floors.setAuthoritative(readsCurrentOf);
   for (const [id, floor, commitments] of erased.floors()) if (!readsCurrentOf(id)) floors.seedFloor(id, floor, commitments);
   let keeper: VersionKeeper | undefined;
-  const source = new SaihmBodySource(opts.port, opts.bodyConfig ?? {}, { floors, refusePreview: (e) => (keeper !== undefined ? keeper.previewRefused(e) : !readsCurrentOf(e.cellId) && erased.blocks(e.cellId, tieOfEntry(e)) !== undefined) });
+  const source = new SaihmBodySource(opts.port, opts.bodyConfig ?? {}, { floors, readsCurrent: readsCurrentOf, refusePreview: (e) => (keeper !== undefined ? keeper.previewRefused(e) : !readsCurrentOf(e.cellId) && erased.blocks(e.cellId, tieOfEntry(e)) !== undefined) });
+  source.noteIndex(raw);
   const ownPlan = ownReadsPlan(opts, entitlement);
   const byId = "reader" in ownPlan ? new OwnCellBodySource(source, ownPlan.reader, { floors }) : undefined;
   const live: BodySource = byId ?? source;
@@ -3643,8 +3884,12 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     textMoved(cellId);
   };
   let fullTextHeld: (cellId: string, body: RecalledBody) => void = () => {};
+  const textChangedAtRest = (cellId: string): void => {
+    bodies.evict(cellId);
+    onTextChanged(cellId);
+  };
   const persistent = opts.bodyStore
-    ? new PersistentBodySource(live, opts.bodyStore, { ...(tierLatency !== undefined ? { onServed: (step: ServeStep, ms: number) => record(step === "own" ? "warm" : "cold", ms) } : {}), versions, floors, onTextChanged })
+    ? new PersistentBodySource(live, opts.bodyStore, { ...(tierLatency !== undefined ? { onServed: (step: ServeStep, ms: number) => record(step === "own" ? "warm" : "cold", ms) } : {}), versions, floors, onTextChanged: textChangedAtRest })
     : undefined;
   const auditTrail = opts.audit;
   const bodies: CachingBodySource = new CachingBodySource(persistent ?? live, {
@@ -3715,11 +3960,9 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
 
   persistent?.holdPrior();
   const listedAtOpen = await versionKeeper.readListing(entries.filter((e) => !e.forgotten).length);
-  const ownReadsBegan = performance.now();
-  let ownReadsAtOpen: Promise<void> | undefined;
   if (lister !== undefined && !listedAtOpen) {
-    await versionKeeper.holdUnconfirmedOwn(entries.filter((e) => !e.forgotten).map((e) => e.cellId), true);
-    ownReadsAtOpen = versionKeeper.confirmOwn();
+    versionKeeper.holdUnconfirmedOwn(entries.filter((e) => !e.forgotten).map((e) => e.cellId));
+    versionKeeper.confirmOwn();
   } else versionKeeper.endUnconfirmed();
   if (listedAtOpen) for (const rec of (await derivedStore?.list?.().catch(() => undefined)) ?? []) for (const src of rec.sources) if (src.version !== undefined) versionKeeper.named.add(src.cellId);
   const absentAtOpen = listedAtOpen ? entries.filter((e) => !e.forgotten && versionKeeper.isNamed(e.cellId) && versionKeeper.tieOf(e.cellId) !== undefined && !versionKeeper.isListed(e.cellId)).map((e) => e.cellId) : [];
@@ -3730,7 +3973,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     for (let i = 0; i < failed.size; i++) versionKeeper.notePurgeFailure();
   }
   const feedConfigured = plan.feedCursor !== undefined;
-  const distrustNow = !feedConfigured && !listedAtOpen;
+  const distrustNow = !feedConfigured && !listedAtOpen && lister === undefined;
   const missedAtOpen: string[] = [];
   if (opts.bodyStore && persistent) {
     try {
@@ -3794,6 +4037,11 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
   const keepOwed = new Set<string>();
   const owedWrites = new Set<Promise<void>>();
   const hostCuts = new Set<() => void>();
+  const saihmWaits = new Set<() => void>();
+  const endSaihmWaits = (): void => {
+    for (const end of [...saihmWaits]) end();
+    saihmWaits.clear();
+  };
   const idleWaiters = new Set<() => void>();
   let hostCutDone = false;
   let cutTimer: ReturnType<typeof setTimeout> | undefined;
@@ -3864,7 +4112,29 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     dropOwed([id]);
     void releaseCursor();
   };
-  const hostLimit = (owe: boolean, inRun?: CheckAttempt, phase?: HostPhase): HostLimit => ({
+  const publishes = new Set<{ readonly ids: readonly string[]; readonly hosts: readonly ErasureListener[] }>();
+  const writeAhead = (): { begin(ids: readonly string[], hosts?: readonly ErasureListener[]): Promise<void> | undefined; end(): void } => {
+    let one: { readonly ids: readonly string[]; readonly hosts: readonly ErasureListener[] } | undefined;
+    let write: Promise<void> | undefined;
+    return {
+      begin: (ids, hosts = []) => {
+        if (one !== undefined) return write;
+        publishes.add((one = { ids, hosts }));
+        for (const id of ids) inHost.set(id, (inHost.get(id) ?? 0) + 1);
+        if (owedLog === undefined || hostOwedShut || ids.every((id) => owedLog.has(id))) return undefined;
+        write = owedLog.add(ids);
+        const landed = write.catch(() => {});
+        owedWrites.add(landed);
+        void landed.finally(() => owedWrites.delete(landed));
+        return write;
+      },
+      end: () => {
+        if (one !== undefined) publishes.delete(one);
+      },
+    };
+  };
+  const hostLimit = (owe: boolean, inRun?: CheckAttempt, phase?: HostPhase, cells = writeAhead()): HostLimit => ({
+    begun: (ids, hosts) => void cells.begin(ids, hosts),
     within: (run) => {
       if (hostCutDone) return Promise.resolve(false);
       let ms = checkRunBounds.limitMs;
@@ -3905,12 +4175,8 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     failed: (listener, id) => (owe ? oweHost(listener, [id]) : versionKeeper.noteUndelivered(listener, [id])),
     delivered: (listener, id) => received(listener, id),
     ahead: async (ids) => {
-      for (const id of ids) inHost.set(id, (inHost.get(id) ?? 0) + 1);
-      if (owedLog !== undefined && !hostOwedShut && !ids.every((id) => owedLog.has(id))) {
-        const write = owedLog.add(ids);
-        const landed = write.catch(() => {});
-        owedWrites.add(landed);
-        void landed.finally(() => owedWrites.delete(landed));
+      const write = cells.begin(ids);
+      if (write !== undefined) {
         if (hostCutDone) return;
         let release!: () => void;
         const cut = new Promise<void>((resolve) => (release = resolve));
@@ -3919,6 +4185,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
       }
     },
     settled: (ids) => {
+      cells.end();
       for (const id of ids) {
         const k = (inHost.get(id) ?? 1) - 1;
         if (k > 0) inHost.set(id, k);
@@ -4051,12 +4318,12 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     for (const timer of retryTimers.values()) clearTimeout(timer);
     retryTimers.clear();
     for (const cut of [...hostCuts]) cut();
+    endSaihmWaits();
     cutReached?.();
   };
   const beginHostClose = (): void => {
     if (cutTimer !== undefined || hostCutDone) return;
     cutTimer = setTimeout(cutHosts, hostPhaseMs());
-    cutTimer.unref?.();
   };
   const hostIdle = (): Promise<void> => (inHost.size === 0 ? Promise.resolve() : new Promise<void>((resolve) => idleWaiters.add(resolve)));
   const closeHostOwed = async (): Promise<void> => {
@@ -4080,6 +4347,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     void releaseCursor();
   };
   const shutHostOwed = async (): Promise<void> => {
+    for (const { ids, hosts } of publishes) for (const fn of hosts) oweHost(fn, ids);
     hostOwedShut = true;
     clearTimeout(cutTimer);
     await boundedByLimit(Promise.allSettled([...owedWrites]));
@@ -4106,12 +4374,15 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
         out.readOut = true;
         session._readOutNow();
       }
+      const readAt = performance.now();
       const read = await opts.port.readIndex();
+      indexReadAt.set(read, readAt);
       const attempt = checkRunScope.getStore();
       if (attempt !== undefined) {
         attempt.readOut = false;
         if (attempt.discarded) return read;
       }
+      source.noteIndex(read);
       versionKeeper.pend(read, stamp, order);
       return read;
     },
@@ -4191,20 +4462,62 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
 
   let standingWiring: StandingWiring | undefined;
   if (opts.standingStore) {
+    const versioned = opts.standingLabelOf === undefined && !opts.standingBodies && opts.port.listVersionsPage !== undefined;
+    const standingText = (id: string): string | undefined => {
+      const label = labelOf.get(id);
+      if (label === undefined || (detector.isMissing(id) && floors.refuses(id))) return undefined;
+      if (opts.standingBodies) return label;
+      const moves = textMoves.get(id);
+      return moves === undefined ? label : `${label}\u{0}t${moves}`;
+    };
+    const heldVersion = (id: string): string | undefined => {
+      if (!versionKeeper.ownKnown(id)) return undefined;
+      try {
+        const ram = bodies.peek(id);
+        const v = ram !== undefined && ram.partial !== true && ram.commitment !== undefined ? ram : persistent?.versionsAtRest().get(id);
+        return v?.commitment === undefined ? undefined : `${v.seq ?? ""}:${v.commitment}`;
+      } catch {
+        return undefined;
+      }
+    };
+    const standingVersion = (id: string): string | undefined => {
+      const v = versionKeeper.listedVersion(id);
+      if (v !== undefined) return `${v.seq ?? ""}:${v.commitment}`;
+      return versioned && !versionKeeper.everListed ? heldVersion(id) : undefined;
+    };
+    const printed = (text: string, version: string | undefined): string => (version === undefined ? text : `${text}\u{0}v${version}`);
     const standingLabelOf: LabelLookup =
       opts.standingLabelOf ??
       ((id) => {
-        const label = labelOf.get(id);
-        if (label === undefined || (detector.isMissing(id) && floors.refuses(id))) return undefined;
-        if (opts.standingBodies) return label;
-        const v = versionKeeper.listedVersion(id);
-        const moves = textMoves.get(id);
-        const text = moves === undefined ? label : `${label}\u{0}t${moves}`;
-        return v === undefined ? text : `${text}\u{0}v${v.seq ?? ""}:${v.commitment}`;
+        const text = standingText(id);
+        return text === undefined || opts.standingBodies ? text : printed(text, standingVersion(id));
       });
+    const unchanged = (id: string, ref: EvidenceRef): boolean => {
+      if (!versioned || ref.version === undefined) return false;
+      const text = standingText(id);
+      if (text === undefined || contentFingerprint(printed(text, ref.version)) !== ref.fingerprint) return false;
+      const now = standingVersion(id);
+      if (now === undefined) return !versionKeeper.everListed;
+      const order = versionOrder(ref.version, now);
+      return order === "same" || (order === "newer" && !versionKeeper.everListed);
+    };
+    const unjudgeable = (id: string, ref: EvidenceRef): boolean => {
+      if (!versioned) return false;
+      if (ref.version !== undefined) {
+        const held = versionKeeper.everListed ? undefined : heldVersion(id);
+        return held !== undefined && versionOrder(ref.version, held) === undefined;
+      }
+      if (!versionKeeper.everListed) return true;
+      const text = standingText(id);
+      return text !== undefined && contentFingerprint(text) === ref.fingerprint;
+    };
+    const versionOf = (id: string, fingerprint: string): string | undefined => {
+      const [text, version] = versioned ? [standingText(id), standingVersion(id)] : [];
+      return text !== undefined && version !== undefined && contentFingerprint(printed(text, version)) === fingerprint ? version : undefined;
+    };
     const index = new ContentFingerprintIndex(
       standingLabelOf,
-      opts.standingBodies ? { bodies: opts.standingBodies } : {},
+      { ...(opts.standingBodies ? { bodies: opts.standingBodies } : {}), unchanged },
     );
     const fence = new WriteFence();
     const raw = opts.standingStore;
@@ -4212,50 +4525,112 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
       snapshot: () => raw.snapshot(),
       record: (answer) => fence.run(async () => raw.record(answer)),
       purge: (cellId) => fence.run(async () => raw.purge(cellId)),
+      ...(raw.purgeWhere !== undefined ? { purgeWhere: (drop: (answer: StandingAnswer) => boolean) => fence.run(async () => raw.purgeWhere!(drop)) } : {}),
       ...(raw.load !== undefined ? { load: () => raw.load!() } : {}),
     };
     bus.subscribe(store.purge);
     bus.subscribe((cellId) => index.forget(cellId));
     const hides = (id: string): { readonly missing: boolean; readonly derivedRefused: boolean } => ({
-      missing: detector.isMissing(id) && floors.refuses(id),
+      missing: floors.withholds(id) || (detector.isMissing(id) && floors.refuses(id)),
       derivedRefused: floors.suppressed().includes(id),
     });
-    standingWiring = { store, index, fence, scope: opts.standingBodies ? "label+body" : "label", hides };
+    standingWiring = { store, index, fence, scope: opts.standingBodies ? "label+body" : "label", hides, provisional: () => versioned && !versionKeeper.everListed, unjudgeable, versionOf };
   }
 
   let refuseErasedCiting: (cellIds: readonly string[], sourceGone: ReadonlySet<string>) => Promise<void> = async () => {};
   const erasureReasons = new Map<string, string>();
-  let orderErased = 0;
+  const erasedSummaries = new Set<string>();
+  const cameBack = new Set<string>();
+  const erasedLog: string[] = [];
+  const noteErased = (id: string): void => void (erasedSummaries.add(id), cameBack.delete(id), erasedLog.push(id));
+  const notErasedNow = new WeakSet<object>(), ordersKept = new WeakSet<object>();
   const cascadeOwed = new Set<string>();
   const publishBounded = (ids: readonly string[], owe: boolean): Promise<void> =>
     bus.publish(ids, undefined, hostLimit(owe, checkRunScope.getStore(), hostPhaseScope.getStore() ?? {}));
-  let cascadeOne: (cellId: string) => Promise<void> = async () => {};
+  const cascadeFence = new WriteFence();
+  const cascadesOut = new Set<Promise<unknown>>();
+  const saihmCut: Required<Pick<StepBounds, "cut" | "onCut">> = {
+    cut: () => hostCutDone || cascadeFence.isShut,
+    onCut: (end) => {
+      if (hostCutDone || cascadeFence.isShut) {
+        end();
+        return () => undefined;
+      }
+      saihmWaits.add(end);
+      return () => void saihmWaits.delete(end);
+    },
+  };
+  const cascadeStep: StepBounds = { limitMs: Infinity, open: () => !cascadeFence.isShut, write: (op) => cascadeFence.run(op), over: () => cascadeFence.over, beat: () => cascadeFence.beat(), ...saihmCut };
+  const ordersNoted = async (fence: WriteFence, ids: readonly string[]): Promise<string | undefined> => {
+    const ds = derivedStore;
+    if (ds?.noteOrders === undefined || ids.length === 0) return undefined;
+    const step: StepBounds = { limitMs: Infinity, open: () => !fence.over, write: (op) => op(), over: () => fence.over, beat: () => fence.beat(), ...saihmCut };
+    return fence.run(() => withinStep(step, () => ds.noteOrders!(ids)));
+  };
+  const ordersOpen = new Set<string>();
+  const ruleHidden = new Map<string, string>();
+  let ruleHeld: readonly string[] = [];
+  const noLongerThere = (id: string): void => {
+    ruleHidden.delete(id);
+    if (ruleHidden.size === 0) ruleHeld = [];
+  };
+  let cascadeOne: (cellId: string, notedAt?: string) => Promise<void> = async () => {};
   if (derivedStore) {
     const ds = derivedStore;
     const cascade = ds.cascade;
-    cascadeOne = async (cellId) => {
-      if (cascade === undefined) return ds.onSourceErased(cellId);
+    const tracked = <T>(run: Promise<T>): Promise<T> => {
+      cascadesOut.add(run);
+      return run.finally(() => cascadesOut.delete(run));
+    };
+    const inOwnStep = <T>(work: () => Promise<T>): Promise<T> => tracked(currentStep() === undefined ? withinStep(cascadeStep, work) : work());
+    cascadeOne = async (cellId, notedAt) => {
+      if (cascade === undefined) return inOwnStep(async () => ds.onSourceErased(cellId));
       let report: { readonly forgotten: readonly string[] };
       try {
-        report = await cascade(cellId);
+        report = await inOwnStep(() => (notedAt === undefined ? cascade(cellId) : cascade(cellId, undefined, notedAt)));
       } catch (e) {
-        orderErased += erasedBeforeFailure(e);
+        for (const id of erasedBeforeFailure(e)) noteErased(id);
+        if (typeof e === "object" && e !== null) notErasedNow.add(e);
         throw e;
       }
-      orderErased += report.forgotten.length;
-      if (report.forgotten.length > 0 && !stepClosed()) await publishBounded(report.forgotten, true);
+      for (const id of report.forgotten) noteErased(id), ordersOpen.delete(id), noLongerThere(id);
+      if (report.forgotten.length > 0 && !stepClosed() && !cascadeFence.isShut) await publishBounded(report.forgotten, true);
     };
-    bus.subscribeBatch(async (cellIds) => {
+    bus.subscribeBatch((cellIds) => tracked((async () => {
       const sourceGone = new Set(cellIds.filter((id) => notOrders.has(id)));
       const due = cellIds.filter((id) => !sourceGone.has(id) && !cascadeOwed.has(id));
+      const noted = ordersNoted(cascadeFence, due).catch(() => undefined);
       await refuseErasedCiting(cellIds, sourceGone).catch(() => versionKeeper.notePurgeFailure());
-      const runs = await Promise.allSettled(due.map((cellId) => cascadeOne(cellId)));
+      await boundedByLimit(noted);
+      const notedAt = await Promise.race([noted, Promise.resolve(undefined)]);
+      const runs = await Promise.allSettled(due.map((cellId) => cascadeOne(cellId, notedAt)));
+      ruleHeld = ruleHeld.filter((id) => !due.includes(id));
       const failed = runs.flatMap((r) => (r.status === "rejected" ? [r.reason as unknown] : []));
-      if (failed.length > 0) throw new AggregateError(failed, `derived cascade: ${failed.length} of ${due.length} failed`);
-    });
+      if (failed.length === 0) return;
+      const failure = new AggregateError(failed, `derived cascade: ${failed.length} of ${due.length} failed`);
+      if (notedAt !== undefined && ds.keepsOrders === true && failed.every((e) => typeof e === "object" && e !== null && notErasedNow.has(e))) ordersKept.add(failure);
+      throw failure;
+    })()));
   }
+  const soon: { timer?: ReturnType<typeof setTimeout> | undefined; of: "opening" | "owed" | "closed" | MemorySession } = { of: "opening" };
+  const checkSoon = (afterMs = 1_000): void => {
+    if ("everyMs" in confirmPlan || soon.timer !== undefined || soon.of === "closed") return;
+    if (typeof soon.of === "string") return void (soon.of = "owed");
+    const session = soon.of;
+    soon.timer = setTimeout(() => {
+      soon.timer = undefined;
+      void (async () => {
+        const recs = (await derivedStore?.list?.()) ?? [];
+        if (!recs.some((r) => r.sources.some((src) => src.order !== undefined))) return;
+        await session.checkErasures().catch(() => undefined);
+        checkSoon(Math.min(2 * afterMs, 60_000));
+      })().catch(() => undefined);
+    }, afterMs);
+    soon.timer.unref?.();
+  };
   const SOURCE_GONE_WHY = "its port reads its source itself, and two reads at least one refresh period apart did not list it";
-  if (opts.audit) bus.subscribe(opts.audit.erasureListener((cellId) => erasureReasons.get(cellId) ?? (notOrders.has(cellId) ? SOURCE_GONE_WHY : undefined)));
+  const audited = opts.audit?.erasureListener((cellId) => erasureReasons.get(cellId) ?? (notOrders.has(cellId) ? SOURCE_GONE_WHY : undefined));
+  if (audited !== undefined) bus.subscribe(audited);
   const shared = opts.derivedLineage;
   if (shared?.forget) bus.subscribeHost((cellId) => shared.forget!(cellId));
   const own = derivedStore;
@@ -4314,11 +4689,22 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
                 const by = /\.\d+Z$/.test(b.line.at) ? t : t + 999;
                 for (const id of map(b.line.cellId)) versionKeeper.noteErasedBy(id, by);
               }
-              if (ids.length > 0) await bus.publish(ids, () => (closeOf.progressAt = performance.now()));
+              if (ids.length > 0) {
+                await bus.publish(ids, () => (closeOf.progressAt = performance.now())).catch((e: unknown) => {
+                  if (!(e instanceof AggregateError) || !e.errors.every((x: unknown) => typeof x === "object" && x !== null && ordersKept.has(x))) throw e;
+                  versionKeeper.notePublishFailure(e);
+                  try {
+                    fo.onError?.(e);
+                  } catch {
+                  }
+                });
+                checkSoon();
+              }
               if (trail !== undefined) for (const b of batch) trail.recordFeed(b);
               if (follower !== undefined) for (const b of batch) follower.erased(b.line.cellId);
             } catch (e) {
               mark.failed = true;
+              if (saihmCut.cut()) void closeOf.fence.shutNow();
               if (closeOf.fence.isShut) return;
               throw e;
             } finally {
@@ -4464,15 +4850,22 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
   const ds = derivedStore;
   if (derivedIds !== undefined) versionKeeper.derivedIds = derivedIds.status;
   if (setAside !== undefined) {
-    versionKeeper.ledgerSetAside = {
-      ...setAside,
-      note: `the derived store's ledger ${setAside.file} could not be read (${setAside.reason}): set aside as ${setAside.aside} (renamed, not deleted) and an empty ledger started in its place`,
-    };
+    const { file, aside, reason, read, carried, uncleared, kept = [] } = setAside;
+    const left = kept.some((k) => k.file === aside);
+    const note = [
+      `the derived store's ledger ${file} could not be read (${reason}): a new ledger started in its place`,
+      ...(read === undefined ? [`It was set aside as ${aside}`] : read > 0 ? [`${read} of its records could be read, and ${carried ?? 0} of them (erasures and orders to erase) go on in the new ledger`] : left ? [] : ["None of its records could be read: repeat any erase you asked for that SAIHM had not confirmed"]),
+      ...(read === undefined || left || uncleared?.includes(aside) === true ? [] : [`${aside} keeps ids, times and receipts, no contents`]),
+      ...(kept.length > 0 ? [`Left as ${kept.length > 1 ? "they were" : "it was"}: ${kept.map((k) => `${k.file} (${k.why})`).join(", ")}`] : []),
+      ...(uncleared !== undefined ? [`Not cleared yet, tried again at the next open: ${uncleared}`] : []),
+    ].join(". ");
+    versionKeeper.ledgerSetAside = { ...setAside, note };
   }
   const suppressedDerived = new Set<string>();
-  const ruleHidden = new Map<string, string>();
-  const publishedGone = new Set<string>();
-  const erasedCiting = new Set<string>();
+  let ruleStands: ReadonlyMap<string, ReadonlySet<string>> = new Map();
+  let goneBefore: ReadonlySet<string> = new Set();
+  const erasedCiting = new Map<string, number>();
+  let erasureReports = 0;
   const changes: DerivedChanges | undefined = ds === undefined ? undefined : (derivedChangesOf.get(opts.port) ?? { marks: new Map(), heldDigest: new Map() });
   if (changes !== undefined) derivedChangesOf.set(opts.port, changes);
   if (changes !== undefined) for (const [id, digest] of unchangedAtRest) if (!changes.heldDigest.has(id)) changes.heldDigest.set(id, digest);
@@ -4691,7 +5084,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     return out;
   };
   const applyRefusals = (recs: readonly { readonly cellId: string; readonly sources: readonly string[] }[]): { readonly purge: Set<string>; readonly judged: number } => {
-    const refusedNow = new Set<string>([...suppressedDerived, ...erasedCiting, ...marked(true)]);
+    const refusedNow = new Set<string>([...suppressedDerived, ...erasedCiting.keys(), ...marked(true)]);
     for (let grew = true; grew; ) {
       grew = false;
       for (const rec of recs) {
@@ -4713,7 +5106,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     for (let grew = true; grew; ) {
       grew = false;
       for (const rec of recs) {
-        if (refusedServing.has(rec.cellId) || !rec.sources.some((src) => refusedServing.has(src) || (detector.isMissing(src) && floors.refuses(src)))) continue;
+        if (refusedServing.has(rec.cellId) || !rec.sources.some((src) => refusedServing.has(src) || (detector.isMissing(src) && floors.refuses(src) && ruleStands.get(rec.cellId)?.has(src) !== true))) continue;
         refusedServing.add(rec.cellId);
         grew = true;
       }
@@ -4759,9 +5152,10 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     return judged;
   };
   refuseErasedCiting = async (cellIds, sourceGone) => {
+    const report = ++erasureReports;
     const recs = await derivedSources();
     const erasedNow = new Set(cellIds.filter((id) => !sourceGone.has(id)));
-    if (recs !== undefined) for (const rec of recs) if (rec.sources.some((src) => erasedNow.has(src))) erasedCiting.add(rec.cellId);
+    if (recs !== undefined) for (const rec of recs) if (rec.sources.some((src) => erasedNow.has(src))) erasedCiting.set(rec.cellId, report), derivedStore?.cascade !== undefined && ordersOpen.add(rec.cellId);
     const st = standingWiring;
     if (st !== undefined) for (const id of cellIds) await st.store.purge(id);
     await suppressStaleDerived(new Set<string>());
@@ -4775,6 +5169,19 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     floors.setSuppressed(now);
     source.invalidate();
   };
+  const stopOrders = ds?.watchOrders?.((cellIds, erased) => {
+    if (erased) return cellIds.forEach((id) => (ordersOpen.delete(id), noLongerThere(id)));
+    const report = ++erasureReports;
+    for (const id of cellIds) erasedCiting.set(id, report), ordersOpen.add(id);
+    refuseAtOnce(cellIds);
+    const st = standingWiring;
+    if (st === undefined) return;
+    void (async () => {
+      const cited = new Set(st.store.snapshot().all().flatMap((a) => a.evidence.map((e) => e.cellId)));
+      for (const id of cellIds) if (cited.has(id)) await st.store.purge(id);
+    })().catch(() => versionKeeper.notePurgeFailure());
+  });
+  session._attachOrders(() => (stopOrders?.(), (soon.of = "closed"), clearTimeout(soon.timer)));
   const refuseChangedCiting = (cellIds: Iterable<string>, heldBefore: ReadonlyMap<string, string | undefined>): void => {
     const moved = new Set(cellIds);
     const from = new Set(moved);
@@ -4823,6 +5230,20 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
       throw e;
     }
   };
+  const letGo = async (ids: readonly string[]): Promise<void> => {
+    if (ids.length === 0) return;
+    await versionKeeper.dropGone(ids);
+    const st = standingWiring;
+    if (st !== undefined) {
+      const cited = new Set(st.store.snapshot().all().flatMap((a) => a.evidence.map((e) => e.cellId)));
+      for (const id of ids) {
+        if (cited.has(id)) await purgeExact(st, id).catch(() => versionKeeper.notePurgeFailure());
+        st.index.forget(id);
+      }
+    }
+    for (const id of ids) await audited?.(id), erasureReasons.delete(id);
+    await bus.publishHosts(ids).catch(() => versionKeeper.notePurgeFailure());
+  };
   const reverifyRefused = (): void => {
     if (ds?.verify === undefined || verifyRefused.size === 0) return;
     const due = [...verifyRefused].filter((id) => (verifyRetry.get(id)?.due ?? 0) <= passes);
@@ -4858,19 +5279,28 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     standingOwed.delete(cellId);
     purgeOwed.delete(cellId);
   });
+  const purgeDrawn = async (st: StandingWiring, id: string, prints: ReadonlySet<string>): Promise<void> => {
+    const drawn = (a: StandingAnswer): boolean => a.evidence.some((e) => e.cellId === id && prints.has(e.fingerprint));
+    if (st.store.purgeWhere !== undefined) return void (await st.store.purgeWhere(drawn));
+    const others = st.store.snapshot().all().filter((a) => a.evidence.some((e) => e.cellId === id) && !drawn(a));
+    await st.store.purge(id);
+    for (const a of others) await st.store.record(a);
+  };
+  let standingUnjudged = false;
   const purgeChangedStanding = async (only?: ReadonlySet<string>): Promise<number> => {
     const st = standingWiring;
     if (st === undefined) return 0;
-    const recorded = new Map<string, Set<string>>();
+    const recorded = new Map<string, Map<string, EvidenceRef>>();
     for (const a of st.store.snapshot().all()) {
       for (const ev of a.evidence) {
         if (only !== undefined && !only.has(ev.cellId)) continue;
-        let set = recorded.get(ev.cellId);
-        if (set === undefined) recorded.set(ev.cellId, (set = new Set()));
-        set.add(ev.fingerprint);
+        let refs = recorded.get(ev.cellId);
+        if (refs === undefined) recorded.set(ev.cellId, (refs = new Map()));
+        refs.set(ev.fingerprint, ev);
       }
     }
     if (recorded.size === 0) return 0;
+    if (only === undefined && st.provisional()) standingUnjudged = true;
     const exactOnly = st.scope === "label+body";
     const unfiled = new Set<string>();
     const leftView = new Set<string>();
@@ -4885,12 +5315,15 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     if (ids.length === 0) return purged;
     await st.index.refresh(ids);
     for (const id of ids) {
-      const prints = recorded.get(id) ?? new Set<string>();
+      const refs = [...(recorded.get(id)?.values() ?? [])];
       const now = st.index.lookup(id);
       if (now === undefined && detector.isMissing(id)) continue;
       if (exactOnly && (now === undefined || fingerprintScope(now) !== "label+body")) continue;
-      if (now === undefined || [...prints].some((p) => p !== now)) {
-        await (exactOnly ? purgeExact(st, id) : st.store.purge(id));
+      const changed = refs.filter((ref) => st.index.lookup(id, ref) !== ref.fingerprint);
+      const kept = only === undefined && now !== undefined ? changed.filter((ref) => st.unjudgeable(id, ref)) : [];
+      if (now === undefined || changed.length > kept.length) {
+        const drop = new Set(changed.filter((ref) => !kept.includes(ref)).map((ref) => ref.fingerprint));
+        await (exactOnly ? purgeExact(st, id) : drop.size === refs.length || now === undefined ? st.store.purge(id) : purgeDrawn(st, id, drop));
         purged++;
       }
     }
@@ -4928,12 +5361,13 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
   const changesCovered = changeCoversPort && changeKept?.cleanAtStart === true;
   const trustKept = listedAtOpen || (feedVouches && changesCovered);
   let late = { deleted: 0, deleteFailures: 0, listFailed: false };
-  await versionKeeper.evictHeldAtOpen(trustKept);
-  if (trustKept) persistent?.releasePrior();
+  const trustPostponed = !trustKept && lister !== undefined;
+  const emptyStore = !trustKept && !trustPostponed;
+  if (!emptyStore) persistent?.releasePrior();
   else if (!distrustNow && persistent !== undefined) late = await persistent.distrustPrior();
   let standingEmptied = 0;
   let standingFailed = false;
-  if (!trustKept && standingWiring !== undefined) {
+  if (emptyStore && standingWiring !== undefined) {
     try {
       await standingWiring.store.load?.();
       const before = standingWiring.store.snapshot().all();
@@ -4943,12 +5377,12 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
       standingFailed = true;
     }
   }
-  if (!trustKept && (opts.bodyStore !== undefined || standingWiring !== undefined)) {
+  if (emptyStore && (opts.bodyStore !== undefined || standingWiring !== undefined)) {
     const r = versionKeeper.atRestAtOpen;
     const atRest = (r?.distrusted ?? 0) + late.deleted;
     const deleteFailures = (r?.deleteFailures ?? 0) + late.deleteFailures;
     const listFailed = (r?.listFailed ?? false) || late.listFailed;
-    const listingWhy = lister !== undefined ? `the version listing could not be read (${versionKeeper.stats.listingFailure ?? "it failed"})` : "there is no version listing";
+    const listingWhy = "there is no version listing";
     const feedWhy = feedReadAtOpen
       ? `the erasure feed lost, could not apply, or saw rewritten ${feedLost} line${feedLost === 1 ? "" : "s"} or file${feedLost === 1 ? "" : "s"} while no session was open (predecessorLost ${feed?.status.predecessorLost ?? 0}, inodeReused ${feed?.status.inodeReused ?? 0}, predecessorPartial ${feed?.status.predecessorPartial ?? 0}, malformed ${feed?.status.malformed ?? 0}, foreign ${feed?.status.foreign ?? 0}, rewrites ${feed?.status.rewrites ?? 0}, prefixUnverified ${feed?.status.prefixUnverified ?? 0})`
       : "the erasure feed is configured but its file was not present and readable at open";
@@ -4968,9 +5402,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
       ? `the erasure feed reports erasures but not updates, ${changeWhy}, and ${listingWhy}, so an update made while no session was open cannot be learned`
       : feedConfigured
       ? `${feedWhy}, and ${listingWhy}, so an erasure made while no session was open cannot be learned`
-      : lister !== undefined
-        ? `there is no erasure feed and ${listingWhy}, so an erasure made while no session was open cannot be learned`
-        : "with no erasure feed and no version listing an erasure made while no session was open cannot be learned";
+      : "with no erasure feed and no version listing an erasure made while no session was open cannot be learned";
     const failed = deleteFailures > 0 || listFailed ? ` (${listFailed ? "the store could not be listed" : `${deleteFailures} delete${deleteFailures === 1 ? "" : "s"} failed`}: every copy an earlier session wrote stays refused)` : "";
     versionKeeper.emptiedAtOpen = {
       atRest,
@@ -4986,7 +5418,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     const r = versionKeeper.atRestAtOpen;
     const atRestKnown = !(distrustNow && opts.bodyStore !== undefined && persistent !== undefined && r === undefined);
     const emptiedClean = atRestKnown && (r?.deleteFailures ?? 0) + late.deleteFailures === 0 && !(r?.listFailed ?? false) && !late.listFailed && !standingFailed;
-    keepChangePosition = trustKept || emptiedClean;
+    keepChangePosition = trustKept || (emptyStore && emptiedClean);
   }
   const atOpen: { erasedSources: number; purgedChanged: number; suppressed: number; faults: number; settlePending?: number } = { erasedSources: 0, purgedChanged: 0, suppressed: 0, faults: 0 };
   await rm(tenantFilePath(opts.store.dir, LEGACY_ABSENCES.prefix, tenantId, LEGACY_ABSENCES.suffix), { force: true }).catch(() => {
@@ -4994,11 +5426,10 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
   });
   let ruleChecks = 0;
   const observedErased = new Set<string>();
-  let ruleErased = 0;
+  let ruleStillHeld = 0;
   let ruleFailedForgets = 0;
   let ruleLastFailure: string | undefined;
   let ruleNotRun: string | undefined;
-  let ruleHeld: readonly string[] = [];
   let ruleMissing: ReadonlyMap<string, string> = new Map();
   let ruleServed: ReadonlySet<string> = new Set();
   const markHidden = new Set<string>();
@@ -5040,16 +5471,23 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     const listing = { complete: listedNow, refused: versionKeeper.listRefused, commitment: (id: string) => (listedNow ? versionKeeper.listedVersion(id)?.commitment : undefined), version: (id: string) => (listedNow ? versionKeeper.listedVersion(id) : undefined) };
     let r: Awaited<ReturnType<typeof check>>;
     await Promise.all([forgetsOut, ...forgetsInFlight]);
+    const reportsBefore = erasureReports;
+    const erasedBefore = erasedLog.length;
+    const erasedSince = (): ReadonlySet<string> => new Set(erasedLog.slice(erasedBefore));
     let checkStopped = false;
     let forgetBegun = false;
     const inFlight = new Set<Promise<void>>();
     const outer = currentStep();
+    const base = outer ?? cascadeStep;
     const inner: StepBounds = {
       get limitMs() {
         return outer?.limitMs ?? checkRunBounds.limitMs;
       },
-      open: () => !checkStopped && (outer?.open() ?? true),
-      write: (op) => (outer !== undefined ? outer.write(op) : op()),
+      open: () => !checkStopped && base.open(),
+      write: (op) => base.write(op),
+      over: () => base.over?.() === true,
+      beat: () => base.beat?.(),
+      ...saihmCut,
       forgetOut: (cellId) => forgetCallsOut.has(cellId) || (outer?.forgetOut?.(cellId) ?? false),
       forgetting: (p, cellId, call) => {
         forgetBegun = true;
@@ -5070,7 +5508,8 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     };
     try {
       const until = performance.now() + budgetMs;
-      const asked = Promise.resolve(withinStep(inner, () => check({ index: raw, listing, until })));
+      const readAt = indexReadAt.get(raw);
+      const asked = Promise.resolve(withinStep(inner, () => check({ index: raw, listing, until, ...(readAt !== undefined ? { readAt } : {}) })));
       asked.catch(() => undefined);
       let timer: ReturnType<typeof setTimeout> | undefined;
       const late = new Promise<never>((_, fail) => {
@@ -5093,43 +5532,62 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
       }
       return;
     }
-    if (stepClosed()) return;
+    if (stepClosed() || cascadeFence.isShut) return;
     if (r === undefined) {
       ruleNotRun = undefined;
       ruleHidden.clear();
+      ruleStands = new Map();
       keepUnjudged(raw);
     } else if (r.notRun !== undefined) {
       ruleNotRun = r.notRun;
       ruleHidden.clear();
-      for (const [id, why] of r.hidden) ruleHidden.set(id, why);
+      ruleStands = new Map();
+      const since = erasedSince();
+      for (const [id, why] of r.hidden) if (!since.has(id)) ruleHidden.set(id, why);
       keepUnjudged(raw);
       refuseAtOnce(r.hidden.keys());
     } else {
       ruleChecks++;
       ruleNotRun = undefined;
       ruleHidden.clear();
-      for (const [id, why] of r.hidden) ruleHidden.set(id, why);
+      ruleStands = r.unlisted ?? new Map();
+      const since = erasedSince();
+      for (const [id, why] of r.hidden) if (!since.has(id)) ruleHidden.set(id, why);
       keepUnjudged(raw);
       refuseAtOnce(r.hidden.keys());
+      for (const id of [...r.hidden.keys(), ...r.forgotten]) ordersOpen.delete(id);
       ruleServed = new Set(r.served);
-      for (const id of r.served) erasedCiting.delete(id);
-      ruleErased += r.forgotten.length;
+      for (const id of r.served) if ((erasedCiting.get(id) ?? 0) <= reportsBefore) erasedCiting.delete(id), ordersOpen.delete(id);
+      for (const id of r.forgotten) noteErased(id);
+      for (const id of r.served) if (erasedSummaries.has(id) && !since.has(id)) cameBack.add(id);
+      ruleStillHeld = r.stillHeld?.length ?? 0;
       ruleFailedForgets += r.failed.length;
       ruleHeld = r.held;
       ruleMissing = r.missing;
+      if (!listedNow && opts.port.listVersionsPage !== undefined) versionKeeper.heardById(r.notFound ?? [], r.foundById ?? []);
+      if (r.notKept !== undefined) ruleLastFailure = r.notKept;
       if (r.held.length > 0) await versionKeeper.withholdMissing(r.held, () => false);
       const seenGone = r.observedErased ?? [];
       for (const id of seenGone) observedErased.add(id);
       if (seenGone.length > 0) await versionKeeper.withholdMissing(seenGone, () => false);
-      const gone = [...r.gone.keys()].filter((id) => !publishedGone.has(id));
-      for (const id of gone) publishedGone.add(id);
-      for (const [id, why] of r.gone) erasureReasons.set(id, why);
-      if (gone.length > 0 || r.forgotten.length > 0) await publishBounded([...gone, ...r.forgotten], true).catch(() => versionKeeper.notePurgeFailure());
+      const notHeld = new Set(r.notHeld ?? []);
+      const gone = [...r.gone.keys()].filter((id) => !goneBefore.has(id));
+      goneBefore = new Set(r.gone.keys());
+      for (const id of gone) erasureReasons.set(id, r.gone.get(id)!);
+      await letGo([...new Set([...gone, ...notHeld])]);
+      const erased = r.forgotten.filter((id) => !notHeld.has(id));
+      if (erased.length > 0) await publishBounded(erased, true).catch(() => versionKeeper.notePurgeFailure());
+      for (const id of verifyRefused) if (ruleServed.has(id)) verifyRetry.set(id, { due: passes, wait: 1 });
+      reverifyRefused();
     }
     await suppressStaleDerived(new Set<string>());
   };
   versionKeeper.onListed = async (raw, listedNow) => {
     await runRuleCheck(raw, listedNow, listingBounds.pageMs);
+    if (listedNow && standingUnjudged) {
+      standingUnjudged = false;
+      await purgeChangedStanding();
+    }
   };
   if (ruleCheck !== undefined) {
     versionKeeper.onRead = (raw) => {
@@ -5138,11 +5596,12 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
   }
   versionKeeper.summaries = () => ({
     checks: ruleChecks,
-    hidden: ruleHidden.size,
-    erased: ruleErased + orderErased,
+    hidden: new Set([...ruleHidden.keys(), ...[...ordersOpen].filter((id) => knownId(id))]).size,
+    erased: erasedSummaries.size - cameBack.size,
     failed: ruleFailedForgets,
     held: ruleHeld.length,
     missing: [...ruleMissing].map(([original, why]) => ({ original, why })),
+    ...(ruleStillHeld > 0 ? { stillHeld: ruleStillHeld } : {}),
     ...(ruleLastFailure !== undefined ? { lastFailure: ruleLastFailure } : {}),
     ...(observedErased.size > 0 ? { observedErased: observedErased.size } : {}),
     ...(ruleNotRun !== undefined ? { notRun: ruleNotRun } : {}),
@@ -5197,6 +5656,9 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
         },
         open: () => !fence.isShut,
         write: (op) => fence.run(op),
+        over: () => fence.over,
+        beat: () => fence.beat(),
+        ...saihmCut,
       };
       const done = inFreshScope({ phase: {} }, () =>
         whileWaitedOn(versionWaitScope, () => withinStep(bounds, async () => {
@@ -5206,14 +5668,14 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
             } catch {
               atOpen.faults++;
             }
+            const notedAt = stopped ? undefined : await ordersNoted(fence, owed).catch(() => void atOpen.faults++);
             for (const id of owed) {
-              if (stopped) break;
+              if (stopped || (notedAt !== undefined && saihmCut.cut())) break;
+              cascadeOwed.delete(id);
               try {
-                await cascadeOne(id);
+                await cascadeOne(id, notedAt ?? undefined);
               } catch {
                 atOpen.faults++;
-              } finally {
-                cascadeOwed.delete(id);
               }
             }
             for (let q = takeBehind(); q !== undefined && !stopped; q = takeBehind()) {
@@ -5228,10 +5690,10 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
       });
       session._attachRuleWork({
         done,
-        stop: () => {
+        stop: (until) => {
           stopped = true;
           closeHostOwed();
-          return fence.shutNow();
+          return fence.shutNow(until);
         },
       });
       if (settleMs > 0) {
@@ -5373,14 +5835,6 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
       atOpen.faults++;
     }
   }
-  if (ownReadsAtOpen !== undefined) {
-    const left = ownReadsBegan + openSettleBound(opts.openSettleMs) - performance.now();
-    if (left > 0) {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([ownReadsAtOpen, new Promise<void>((r) => (timer = setTimeout(r, left)))]);
-      clearTimeout(timer);
-    }
-  }
   if (follower !== undefined && keepChangePosition && announcedPurged) await follower.keepPosition();
   opening = false;
   retryOpenOwed();
@@ -5391,6 +5845,20 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     }, 0).unref?.();
   }
   session._attachHostOwed(closeHostOwed, shutHostOwed, beginHostClose);
+  session._attachCascades({
+    settled: async (until) => {
+      while (cascadesOut.size > 0) if (!(await settledBy(Promise.allSettled([...cascadesOut]), until))) return;
+      await settledBy(hostIdle(), until);
+    },
+    shut: async (until) => {
+      const landed = cascadeFence.shutNow(until);
+      endSaihmWaits();
+      await landed;
+    },
+  });
   bus.hostsFromNow();
+  const owed = soon.of === "owed";
+  if (soon.of !== "closed") soon.of = session;
+  if (owed) checkSoon();
   return session;
 }

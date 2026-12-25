@@ -1,5 +1,5 @@
 import type { Embedder, EmbedResult } from "./types.js";
-import { loadTransformers, ortRuntime } from "./transformers_runtime.js";
+import { loadModelFiles, loadTransformers, ortRuntime } from "./transformers_runtime.js";
 
 const MINILM_REPO = "Xenova/all-MiniLM-L6-v2";
 
@@ -13,7 +13,7 @@ export class LocalMiniLmEmbedder implements Embedder {
   private async pipe(): Promise<(texts: string[], opts: unknown) => Promise<unknown>> {
     if (this.extractor) return this.extractor;
     const { lib, modelOptions } = await loadTransformers();
-    const extractor = await lib.pipeline("feature-extraction", MINILM_REPO, { dtype: "q8", ...modelOptions });
+    const extractor = await loadModelFiles(lib.env.cacheDir, MINILM_REPO, () => lib.pipeline("feature-extraction", MINILM_REPO, { dtype: "q8", ...modelOptions }));
     this.extractor = extractor as unknown as (texts: string[], opts: unknown) => Promise<unknown>;
     return this.extractor;
   }

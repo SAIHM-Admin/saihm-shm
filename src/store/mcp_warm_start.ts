@@ -39,6 +39,7 @@ export type LocalCode =
   | "shm_answer_malformed"
   | "shm_residue"
   | "shm_io_error"
+  | "shm_abandoned"
   | "shm_not_offered";
 
 export const LOCAL_CODES: readonly LocalCode[] = Object.freeze([
@@ -50,6 +51,7 @@ export const LOCAL_CODES: readonly LocalCode[] = Object.freeze([
   "shm_answer_malformed",
   "shm_residue",
   "shm_io_error",
+  "shm_abandoned",
   "shm_not_offered",
 ] as const);
 
@@ -144,6 +146,15 @@ export function latestFileProblem(st: EntryStat, uid: number, maxBytes: number):
   return null;
 }
 
+async function untilAborted<T>(signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
+  if (signal === undefined) return call();
+  const abandoned = (): McpWarmStartError => local("shm_abandoned", "put: given up before the tool answered: the caller is closing");
+  if (signal.aborted) throw abandoned();
+  let end!: () => void;
+  const aborted = new Promise<never>((_, reject) => signal.addEventListener("abort", (end = () => reject(abandoned())), { once: true }));
+  return Promise.race([call(), aborted]).finally(() => signal.removeEventListener("abort", end));
+}
+
 type Op = "put" | "latest" | "list" | "delete";
 const TOOL: Readonly<Record<Op, string>> = { put: "saihm_remember", latest: "saihm_recall", list: "saihm_recall", delete: "saihm_forget" };
 const named = (op: Op): string => `${TOOL[op]} (warmStart ${op})`;
@@ -222,7 +233,7 @@ export class McpWarmStart implements WarmStart {
     return t;
   }
 
-  async put(payload: Uint8Array, opts: { readonly coversThrough: string }): Promise<{ readonly snapshotId: string; readonly createdAt: string; readonly bytes: number }> {
+  async put(payload: Uint8Array, opts: { readonly coversThrough: string; readonly signal?: AbortSignal }): Promise<{ readonly snapshotId: string; readonly createdAt: string; readonly bytes: number }> {
     this.offered("put");
     if (!(payload instanceof Uint8Array)) throw local("shm_bad_argument", "put: the payload must be bytes");
     const coversThrough: unknown = (opts as { readonly coversThrough?: unknown } | undefined)?.coversThrough;
@@ -233,7 +244,7 @@ export class McpWarmStart implements WarmStart {
     return this.thenRemove(
       async () => {
         await this.writePut(putPath, payload);
-        const a = await this.call("put", { warmStart: "put", coversThrough, token });
+        const a = await untilAborted(opts.signal, () => this.call("put", { warmStart: "put", coversThrough, token }));
         if (a.kind !== "object") throw local("shm_answer_malformed", `${named("put")}: the answer is not an object`);
         return { snapshotId: snapshotIdOf(a.value, "put"), createdAt: createdAtOf(a.value, "put"), bytes: bytesOf(a.value, "put") };
       },

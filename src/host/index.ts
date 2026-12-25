@@ -16,7 +16,8 @@ export {
 export { parseHostEvent, forwardableEvent, HOST_EVENT_FIELDS, type HostEvent, type HostEventName, type PromptEvent, type ActionEvent } from "./event.js";
 export { hostReply, sanitizeHostReply, serializeHostReply, type HostHookReply } from "./reply.js";
 export { TranscriptCompactionCounter, type TranscriptCompactionOptions, type CompactCountOf } from "./compaction.js";
-export { runHostHook, type HostHookClientOptions, type HostHookClientOutcome, type HostHookTarget } from "./client.js";
+export { TranscriptConversation, promptKey, type TranscriptConversationOptions, type ConversationOf, type ConversationNow, type ReplyRef } from "./conversation.js";
+export { runHostHook, type HookPlaces, type HostHookClientOptions, type HostHookClientOutcome, type HostHookTarget } from "./client.js";
 export { MAX_SOCKET_PATH_BYTES, socketPathProblem } from "./socket_path.js";
 export { sessionsUnder, ALL_SESSIONS, type SessionAdmission, type SessionRef } from "./sessions.js";
 export {

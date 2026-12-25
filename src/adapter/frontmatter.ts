@@ -10,6 +10,10 @@ export interface ParsedDocument {
 
 const METADATA_BLOCK = "metadata";
 
+const BLOCK_SCALAR = /^[>|](?:[+-]?[1-9]?|[1-9][+-])(?:[ \t]+#.*)?$/;
+
+const NOT_TEXT = /^-(?:\s|$)|^[[{]|^[^\s"'][^:]*:(?:\s|$)|^(?:"[^"]*"|'[^']*')[ \t]*:(?:\s|$)/;
+
 const STAMP_KEYS = ["thread", "status", "kind", "conventionVersion", "convention-version"] as const;
 
 export function parseFrontmatter(text: string): ParsedDocument {
@@ -21,17 +25,47 @@ export function parseFrontmatter(text: string): ParsedDocument {
   let inMeta = false;
   let metaSeen = false;
   let childIndent: string | undefined;
+  let description: string[] | undefined;
+  let inBlock = false;
+  let comment = "";
+  const endDescription = (): void => {
+    if (description !== undefined) fm.set("description", unquote(description.length > 0 ? description.join(" ") : comment));
+    description = undefined;
+  };
+  const inQuotes = (lines: readonly string[]): boolean => {
+    const quote = lines[0]?.[0];
+    return (quote === '"' || quote === "'") && !(lines.at(-1)!.endsWith(quote) && (lines.length > 1 || lines[0]!.length > 1));
+  };
   for (const line of (m[1] ?? "").split(/\r?\n/)) {
     const kv = /^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t]*(.*)$/.exec(line);
     if (kv) {
       const key = kv[1]!;
-      const value = unquote((kv[2] ?? "").trim());
+      const written = (kv[2] ?? "").trim();
+      const block = key === "description" && BLOCK_SCALAR.test(written);
+      const commented = key === "description" && written.startsWith("#");
+      const none = block || commented;
+      const value = none ? "" : unquote(written);
+      endDescription();
       inMeta = key === METADATA_BLOCK && value === "" && !metaSeen;
       if (key === METADATA_BLOCK) metaSeen = true;
       if (fm.has(key)) continue;
       fm.set(key, value);
+      if (key === "description") {
+        description = none || written === "" ? [] : [written];
+        inBlock = block;
+        comment = commented ? written : "";
+      }
       continue;
     }
+    if (description !== undefined && /^[ \t]*$|^[ \t]+\S/.test(line)) {
+      const text = line.trim();
+      if (text === "" || (!inBlock && text.startsWith("#") && !inQuotes(description))) continue;
+      if (description.length > 0 || inBlock || !NOT_TEXT.test(text)) {
+        description.push(text);
+        continue;
+      }
+    }
+    endDescription();
     if (!inMeta) continue;
     const child = /^([ \t]+)([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t]*(.*)$/.exec(line);
     if (!child) {
@@ -40,8 +74,10 @@ export function parseFrontmatter(text: string): ParsedDocument {
     }
     childIndent ??= child[1]!;
     if (child[1] !== childIndent) continue;
-    if (!meta.has(child[2]!)) meta.set(child[2]!, unquote((child[3] ?? "").trim()));
+    const written = (child[3] ?? "").trim();
+    if (!meta.has(child[2]!)) meta.set(child[2]!, child[2] === "description" && BLOCK_SCALAR.test(written) ? "" : unquote(written));
   }
+  endDescription();
   const keys = new Map<string, string>(meta);
   for (const [k, v] of fm) keys.set(k, v);
   return { frontmatter: fm, metadata: meta, keys, body: src.slice(m[0].length) };

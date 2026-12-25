@@ -11,7 +11,10 @@ export type {
   InjectionDrop,
   InjectionResult,
   CueDeriver,
+  CueGroups,
 } from "./proactive_injector.js";
+
+export { promptCues } from "./prompt_cues.js";
 
 export { selectNovel } from "./novelty.js";
 export type {

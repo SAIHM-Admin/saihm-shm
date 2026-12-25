@@ -1,7 +1,7 @@
 {
   "name": "@saihm/shm",
-  "version": "0.40.0",
-  "description": "Super-Human Memory for AI agents: the right memories at the right moment, ranked and encrypted on your machine. The layer that puts SAIHM memory to work.",
+  "version": "0.41.0",
+  "description": "Super-Human Memory for AI agents: the right memories at the right moment, ranked and encrypted on your machine. Works out of the box with Claude Code, a folder of Markdown notes and a SAIHM account (the free plan included), and with SAIHM cells through your own read port.",
   "keywords": [
     "ai",
     "ai-agents",
@@ -156,7 +156,8 @@
     "dist",
     "README.md",
     "LICENSE",
-    "NOTICE"
+    "NOTICE",
+    "CONTRIBUTING.md"
   ],
   "sideEffects": false,
   "scripts": {

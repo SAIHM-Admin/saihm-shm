@@ -1,7 +1,7 @@
 import { decodeSnapshot, encodeSnapshot, SnapshotFormatError, type SnapshotPart } from "./snapshot_format.js";
 
 export interface WarmStart {
-  put(payload: Uint8Array, opts: { readonly coversThrough: string }): Promise<{ readonly snapshotId: string; readonly createdAt: string; readonly bytes: number }>;
+  put(payload: Uint8Array, opts: { readonly coversThrough: string; readonly signal?: AbortSignal }): Promise<{ readonly snapshotId: string; readonly createdAt: string; readonly bytes: number }>;
   latest(): Promise<{ readonly snapshotId: string; readonly createdAt: string; readonly coversThrough: string; readonly payload: Uint8Array } | null>;
   list(): Promise<ReadonlyArray<{ readonly snapshotId: string; readonly createdAt: string; readonly bytes: number; readonly coversThrough: string }>>;
   delete(snapshotId: string): Promise<void>;
@@ -38,7 +38,7 @@ export async function restoreOrCold(ws: WarmStart | undefined, expect: { readonl
 
 export async function takeSnapshot(
   ws: WarmStart | undefined,
-  i: { readonly agentIdHash: string; readonly coversThrough: string | null; readonly createdAt: string; readonly parts: readonly SnapshotPart[] },
+  i: { readonly agentIdHash: string; readonly coversThrough: string | null; readonly createdAt: string; readonly parts: readonly SnapshotPart[]; readonly signal?: AbortSignal },
 ): Promise<TakeOutcome> {
   if (ws === undefined) return { ok: false, reason: "warm start is not offered to this identity" };
   if (i.coversThrough === null) return { ok: false, reason: "no fully applied cursor yet: a snapshot cannot claim coverage" };
@@ -49,7 +49,7 @@ export async function takeSnapshot(
     return { ok: false, reason: e instanceof SnapshotFormatError ? e.message : "the payload could not be built" };
   }
   try {
-    const r = await ws.put(payload, { coversThrough: i.coversThrough });
+    const r = await ws.put(payload, { coversThrough: i.coversThrough, ...(i.signal !== undefined ? { signal: i.signal } : {}) });
     return { ok: true, snapshotId: r.snapshotId, coversThrough: i.coversThrough, bytes: r.bytes };
   } catch (e) {
     const code = errorCode(e);

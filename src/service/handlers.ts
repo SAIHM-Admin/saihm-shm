@@ -1,4 +1,5 @@
 import type { ResidentSession, ResidentHealth } from "./resident.js";
+import { promptCues } from "../inject/prompt_cues.js";
 import type { InjectionBudget, InjectionResult } from "../inject/proactive_injector.js";
 import { deriveActionCue, type PendingAction } from "../inject/action_cue.js";
 import type { Scope, ScopeSpec } from "../retrieval/scope.js";
@@ -6,6 +7,7 @@ import type { MemorySession, WorkstreamAccount } from "../session/memory_session
 import { DEFAULT_ANSWER_CONFIG } from "../answer/answer_layer.js";
 import { LatencyRecorder, SERVICE_TIERS, evaluateServiceLevel, evaluateTierLevel, type ServiceLevel, type ServiceLevelVerdict, type TierLevelVerdict } from "./service_level.js";
 import type { Tier } from "../tiers/membership.js";
+import { readNow, type BodyNow } from "../answer/bodies_now.js";
 import type { RecalledBody } from "../saihm_client/types.js";
 
 export class ServiceError extends Error {
@@ -21,6 +23,7 @@ export class ServiceError extends Error {
 export interface ServiceOptions {
   readonly guidanceScope?: Scope;
   readonly preact?: boolean;
+  readonly bodyNow?: BodyNow;
   readonly injectBudget?: InjectionBudget;
   readonly relevanceFloor?: number;
   readonly preactBudget?: InjectionBudget;
@@ -35,6 +38,7 @@ export type ServiceHealth = ResidentHealth & { readonly serviceLevels?: readonly
 
 export const RECALL_TEXT_MAX_K = 20;
 export const RECALL_TEXT_MAX_CHARS = 2000;
+const RECALL_SPARE = 50;
 
 export interface RecallRequest {
   readonly q: string;
@@ -100,15 +104,14 @@ async function withTexts(session: Pick<MemorySession, "bodies" | "bus">, hits: r
   return hits.map((h) => {
     const b = byId.get(h.cellId);
     if (b === undefined || typeof b.plaintext !== "string" || erasedDuring.has(h.cellId)) return { ...h, textUnavailable: "unavailable" as const };
-    const cps = Array.from(b.plaintext.slice(0, 2 * (RECALL_TEXT_MAX_CHARS + 1)));
-    const cut = cps.length > RECALL_TEXT_MAX_CHARS;
-    return {
-      ...h,
-      text: (cut ? cps.slice(0, RECALL_TEXT_MAX_CHARS) : cps).join(""),
-      ...(cut ? { truncated: true as const } : {}),
-      ...(b.partial === true ? { partial: true as const } : {}),
-    };
+    return { ...h, ...recallHead(b.plaintext), ...(b.partial === true ? { partial: true as const } : {}) };
   });
+}
+
+function recallHead(text: string): { readonly text: string; readonly truncated?: true } {
+  const cps = Array.from(text.slice(0, 2 * (RECALL_TEXT_MAX_CHARS + 1)));
+  const cut = cps.length > RECALL_TEXT_MAX_CHARS;
+  return { text: (cut ? cps.slice(0, RECALL_TEXT_MAX_CHARS) : cps).join(""), ...(cut ? { truncated: true as const } : {}) };
 }
 
 export interface PreactRequest {
@@ -165,6 +168,8 @@ export function parseScopeSpec(raw: unknown): ScopeSpec {
   return out as ScopeSpec;
 }
 
+const INJECT_CUE_TIME_MS = 1_000;
+
 export class ServiceHandlers {
   readonly latency: LatencyRecorder;
 
@@ -220,38 +225,50 @@ export class ServiceHandlers {
     if (withText && k > RECALL_TEXT_MAX_K) throw new ServiceError(400, `k must be at most ${RECALL_TEXT_MAX_K} when text is asked for`);
     return this.resident.use(async (session) => {
       const t0 = Date.now();
-      const selOpts = { maxK: k, ...(req.asOfEpoch !== undefined ? { asOfEpoch: req.asOfEpoch } : {}) };
+      const selOpts = { ...(req.asOfEpoch !== undefined ? { asOfEpoch: req.asOfEpoch } : {}) };
       const rr = session.answerRetriever;
-      let detailed: boolean;
-      let hits: RecallHit[];
-      if (typeof rr.selectDetailed === "function") {
-        detailed = true;
-        hits = (await rr.selectDetailed(q, selOpts)).map((h, i) => ({
+      const detailed = typeof rr.selectDetailed === "function";
+      const ranked = async (maxK: number): Promise<RecallHit[]> => {
+        if (typeof rr.selectDetailed !== "function") return (await rr.select(q, { ...selOpts, maxK })).map((cellId, i) => ({ cellId, rank: i + 1 }));
+        return (await rr.selectDetailed(q, { ...selOpts, maxK })).map((h, i) => ({
           cellId: h.cellId,
           rank: i + 1,
           ...(h.derived === true ? { derived: true as const } : {}),
           ...(h.supersededBy !== undefined ? { supersededBy: h.supersededBy } : {}),
           ...(h.retiredBy !== undefined ? { retiredBy: h.retiredBy } : {}),
         }));
-      } else {
-        detailed = false;
-        hits = (await rr.select(q, selOpts)).map((cellId, i) => ({ cellId, rank: i + 1 }));
-      }
+      };
+      const hits = await ranked(k);
       const ms = Date.now() - t0;
       if (!withText) return { q, k, ms, detailed, hits };
-      return { q, k, ms, detailed, hits: await withTexts(session, hits.slice(0, k)), text: true };
+      let shown = await this.textsOf(session, hits.slice(0, k));
+      if (shown.length < k && hits.length >= k) shown = (await this.textsOf(session, await ranked(k + RECALL_SPARE))).slice(0, k);
+      return { q, k, ms, detailed, hits: shown, text: true };
     });
   }
 
-  private injectorOptions(budget: InjectionBudget | undefined): { budget?: InjectionBudget; relevanceFloor?: number } {
-    return { ...(budget !== undefined ? { budget } : {}), ...(this.opts.relevanceFloor !== undefined ? { relevanceFloor: this.opts.relevanceFloor } : {}) };
+  private async textsOf(session: MemorySession, hits: readonly RecallHit[]): Promise<RecallHit[]> {
+    const { bodyNow } = this.opts;
+    if (bodyNow === undefined) return withTexts(session, hits);
+    const { now, unread } = await readNow(hits.map((h) => h.cellId), bodyNow);
+    const kept = unread.size === 0 ? [] : await withTexts(session, hits.filter((h) => unread.has(h.cellId)));
+    const shown = hits.flatMap((h) => {
+      const body = now.get(h.cellId);
+      return body !== undefined ? [{ ...h, ...recallHead(body.plaintext) }] : kept.filter((x) => x.cellId === h.cellId).slice(0, 1);
+    });
+    return shown.map((h, i) => ({ ...h, rank: i + 1 }));
+  }
+
+  private injectorOptions(budget: InjectionBudget | undefined): { budget?: InjectionBudget; relevanceFloor?: number; bodyNow?: BodyNow } {
+    const { relevanceFloor, bodyNow } = this.opts;
+    return { ...(budget !== undefined ? { budget } : {}), ...(relevanceFloor !== undefined ? { relevanceFloor } : {}), ...(bodyNow !== undefined ? { bodyNow } : {}) };
   }
 
   async inject(req: { readonly taskContext: string; readonly budget?: InjectionBudget }): Promise<InjectionResult> {
     return this.timed("inject", async () => {
       const task = nonEmpty(req.taskContext, "taskContext");
       const budget = req.budget ?? this.opts.injectBudget;
-      return this.resident.use((session) => session.proactiveInjector(this.injectorOptions(budget)).assemble(task));
+      return this.resident.use((session) => session.proactiveInjector({ ...this.injectorOptions(budget), deriveCue: promptCues, cueTimeMs: INJECT_CUE_TIME_MS }).assemble(task));
     });
   }
 

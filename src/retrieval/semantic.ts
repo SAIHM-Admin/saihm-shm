@@ -8,6 +8,7 @@ import type { Embedder } from "../embed/types.js";
 import { FlatStore, type VectorStore } from "./vector_store.js";
 import { HnswStore, DEFAULT_HNSW, type HnswParams } from "./hnsw_store.js";
 import { computeVersionSupersededBy } from "./version_supersession.js";
+import { holding, read, type Word } from "./words.js";
 
 export interface RrfConfig {
   readonly k: number;
@@ -65,6 +66,13 @@ interface Row {
   readonly supersededBy?: string;
   readonly derived: boolean;
   readonly retiredBy?: string;
+  readonly blank?: true;
+  readonly words: readonly Word[];
+}
+
+function rowOf(id: number, cellId: string, label: string, epoch: number): Row {
+  const text = retrievalText(label);
+  return { id, cellId, tokens: tokenize(text), epoch, derived: isDerivedLabel(label), ...(/[\p{L}\p{N}]/u.test(text) ? {} : { blank: true as const }), words: read(text) };
 }
 
 export interface PrecomputedRow {
@@ -118,6 +126,7 @@ export interface SelectConfig {
   readonly asOfEpoch?: number;
   readonly excludeRetired?: boolean;
   readonly scope?: Scope;
+  readonly words?: ReadonlyMap<string, number>;
   readonly queryVector?: QueryVector;
 }
 
@@ -189,7 +198,7 @@ export class SemanticRetriever {
     for (let i = 0; i < live.length; i++) {
       const e = live[i]!;
       const sb = supersededBy?.get(e.cellId);
-      const base = { id: i, cellId: e.cellId, tokens: tokenize(retrievalText(e.label)), epoch: e.epoch, derived: isDerivedLabel(e.label) };
+      const base = rowOf(i, e.cellId, e.label, e.epoch);
       byId.set(i, sb !== undefined ? { ...base, supersededBy: sb } : base);
       items.push({ id: i, vec: l2normalize(res.vectors[i]!) });
     }
@@ -230,7 +239,7 @@ export class SemanticRetriever {
         );
       }
       const sb = supersededBy?.get(r.cellId);
-      const base = { id: i, cellId: r.cellId, tokens: tokenize(retrievalText(r.label)), epoch: r.epoch, derived: isDerivedLabel(r.label) };
+      const base = rowOf(i, r.cellId, r.label, r.epoch);
       byId.set(i, sb !== undefined ? { ...base, supersededBy: sb } : base);
       items.push({ id: i, vec: l2normalize(r.vec) });
     }
@@ -274,7 +283,7 @@ export class SemanticRetriever {
     for (let i = 0; i < live.length; i++) {
       const r = live[i]!;
       const sb = supersededBy.get(r.cellId);
-      const base = { id: i, cellId: r.cellId, tokens: tokenize(retrievalText(r.label)), epoch: r.ingestEpoch, derived: isDerivedLabel(r.label) };
+      const base = rowOf(i, r.cellId, r.label, r.ingestEpoch);
       byId.set(i, sb !== undefined ? { ...base, supersededBy: sb } : base);
       items.push({ id: i, vec: l2normalize(res.vectors[i]!) });
     }
@@ -339,7 +348,7 @@ export class SemanticRetriever {
     this.withdraw(row.cellId);
     const id = this.nextId++;
     add.call(this.store, id, vec);
-    this.byId.set(id, { id, cellId: row.cellId, tokens: tokenize(retrievalText(row.label)), epoch: row.epoch, derived: isDerivedLabel(row.label) });
+    this.byId.set(id, rowOf(id, row.cellId, row.label, row.epoch));
   }
 
   setRetirements(map: ReadonlyMap<string, string>): void {
@@ -472,7 +481,7 @@ export class SemanticRetriever {
   async selectDetailed(query: string, opts?: Partial<SelectConfig>): Promise<RankedHit[]> {
     this.assertOpen("selectDetailed");
     const cfg: SelectConfig = { ...DEFAULT_SELECT, ...opts };
-    const arr = await this.rankScored(query, cfg.asOfEpoch, cfg.scope, cfg.excludeRetired, cfg.queryVector);
+    const arr = cfg.words !== undefined ? await this.rankByWords(query, cfg.words, cfg) : await this.rankScored(query, cfg.asOfEpoch, cfg.scope, cfg.excludeRetired, cfg.queryVector);
     const seen = new Set<string>();
     const distinct: ScoredRow[] = [];
     for (const x of arr) {
@@ -484,7 +493,7 @@ export class SemanticRetriever {
       distinct.push(x);
     }
     if (distinct.length === 0) return [];
-    const keep = floorCut(distinct, cfg);
+    const keep = cfg.words !== undefined ? Math.min(distinct.length, cfg.maxK) : floorCut(distinct, cfg);
     const hits = distinct.slice(0, keep).map((x) => this.hitOf(x, cfg.scope));
     const judging = this.hitsJudge?.(hits);
     if (judging === undefined) return hits;
@@ -558,6 +567,19 @@ export class SemanticRetriever {
     return { vector: q0, modelId: this.embedder.modelId };
   }
 
+  private async rankByWords(query: string, words: ReadonlyMap<string, number>, cfg: SelectConfig): Promise<ScoredRow[]> {
+    if (words.size === 0) return [];
+    const place = new Map((await this.rankScored(query, cfg.asOfEpoch, cfg.scope, cfg.excludeRetired, cfg.queryVector)).map((x, i) => [x.id, i])), held = holding(words), arr: ScoredRow[] = [];
+    for (const row of this.byId.values()) {
+      if ((cfg.asOfEpoch !== undefined && !(row.epoch <= cfg.asOfEpoch)) || !admitsSafely(cfg.scope, row.cellId) || this.retiredOut(row, cfg.scope, cfg.excludeRetired) || this.withheld.has(row.cellId)) continue;
+      let score = held(row.words).weight;
+      if (row.supersededBy !== undefined && admitsSafely(cfg.scope, row.supersededBy)) score *= 1 - this.sup.penalty;
+      if (score > 0) arr.push({ id: row.id, score, dense: false, lexical: true });
+    }
+    const at = (x: ScoredRow): number => place.get(x.id) ?? Number.MAX_SAFE_INTEGER;
+    return arr.sort((a, b) => b.score - a.score || at(a) - at(b) || this.tiebreak(a.id, b.id));
+  }
+
   private async rankScored(query: string, asOfEpoch?: number, scope?: Scope, excludeRetired?: boolean, queryVector?: QueryVector): Promise<ScoredRow[]> {
     let q0: Float32Array;
     if (queryVector !== undefined) {
@@ -591,7 +613,7 @@ export class SemanticRetriever {
     const inDense = new Set<number>();
     const inLexical = new Set<number>();
 
-    const dense = this.store.query(qv, this.denseLimit);
+    const dense = this.store.query(qv, this.denseLimit).filter((h) => this.byId.get(h.id)!.blank !== true);
     const denseC = within ? dense.filter((h) => within(h.id)) : dense;
     for (const h of denseC) inDense.add(h.id);
     this.rankInto(rrf, denseC);

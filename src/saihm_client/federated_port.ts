@@ -1,4 +1,5 @@
-import type { IndexEntry, RecalledBody, RecallOptions, SaihmReadPort } from "./types.js";
+import { Answering } from "./answering.js";
+import type { IndexEntry, RecalledBody, RecallOptions, SaihmReadPort, RecallFailing } from "./types.js";
 import type { LifecycleStamp, StampSource } from "../retrieval/thread_lifecycle.js";
 
 export interface FederatedSource {
@@ -13,6 +14,9 @@ export interface FederatedReadPortOptions {
 }
 
 export const DEFAULT_SEPARATOR = "::";
+
+const SLOW_SOURCE_MS = 1_000;
+const SLOW_SOURCE_PAUSE_MS = 5_000;
 
 export class FederatedReadPort implements SaihmReadPort {
   readonly tenantId: string;
@@ -29,7 +33,18 @@ export class FederatedReadPort implements SaihmReadPort {
   tagOf(port: unknown): string | undefined {
     return this.sources.find((s) => s.port === port)?.tag;
   }
+  identityOf(tag: string): string | undefined {
+    return this.sources.find((s) => s.tag === tag)?.port.agentIdHash;
+  }
   private recallSourceFailures = 0;
+  private readonly answering = new Map<string, Answering>();
+  recallFailing(cellId: string): RecallFailing | undefined {
+    for (const s of this.sources) {
+      const p = `${s.tag}${this.sep}`;
+      if (cellId.startsWith(p)) return this.answering.get(s.tag)!.failing ?? s.port.recallFailing?.(cellId.slice(p.length));
+    }
+    return undefined;
+  }
 
   constructor(sources: readonly FederatedSource[], opts: FederatedReadPortOptions = {}) {
     if (sources.length === 0) throw new Error("FederatedReadPort needs >=1 source");
@@ -43,6 +58,7 @@ export class FederatedReadPort implements SaihmReadPort {
       }
       if (seen.has(s.tag)) throw new Error(`FederatedReadPort duplicate source tag "${s.tag}"`);
       seen.add(s.tag);
+      this.answering.set(s.tag, new Answering());
     }
     this.sources = [...sources];
     this.tenantId = opts.tenantId ?? `federated(${this.sources.map((s) => s.tag).join("+")})`;
@@ -101,17 +117,31 @@ export class FederatedReadPort implements SaihmReadPort {
 
   async recallByQuery(query: string, opts?: RecallOptions): Promise<RecalledBody[]> {
     const out: RecalledBody[] = [];
-    for (const s of this.sources) {
-      let bodies: readonly RecalledBody[];
-      try {
-        bodies = await s.port.recallByQuery(query, opts);
-      } catch {
-        this.recallSourceFailures++;
-        continue;
-      }
-      for (const b of bodies) out.push({ ...b, cellId: this.prefix(s.tag, b.cellId) });
-    }
+    for (const s of this.sources) out.push(...(await this.recallFrom(s, (port) => port.recallByQuery(query, opts))));
     return out;
+  }
+
+  async recallOf(cellId: string, query: string, opts?: RecallOptions): Promise<RecalledBody[]> {
+    for (const s of this.sources) {
+      const p = this.prefix(s.tag, "");
+      if (cellId.startsWith(p)) return this.recallFrom(s, (port) => (port.recallOf !== undefined ? port.recallOf(cellId.slice(p.length), query, opts) : port.recallByQuery(query, opts)));
+    }
+    return [];
+  }
+
+  private async recallFrom(s: FederatedSource, recall: (port: SaihmReadPort) => Promise<RecalledBody[]>): Promise<RecalledBody[]> {
+    const member = this.answering.get(s.tag)!;
+    const was = member.failures;
+    if (was !== undefined && was.ms >= SLOW_SOURCE_MS && performance.now() - was.at < SLOW_SOURCE_PAUSE_MS) {
+      this.recallSourceFailures++;
+      return [];
+    }
+    try {
+      return (await member.recall(() => recall(s.port))).map((b) => ({ ...b, cellId: this.prefix(s.tag, b.cellId) }));
+    } catch {
+      this.recallSourceFailures++;
+      return [];
+    }
   }
 
   get stats(): { readonly recallSourceFailures: number } {

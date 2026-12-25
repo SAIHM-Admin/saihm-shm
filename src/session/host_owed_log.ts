@@ -185,12 +185,18 @@ export class HostOwedLog {
   }
 
   private write(): Promise<void> {
-    const run = this.chain.then(() => this.writeNow());
+    if (this.next !== undefined) return this.next;
+    const run = this.chain.then(() => {
+      this.next = undefined;
+      return this.writeNow();
+    });
+    this.next = run;
     this.chain = run.catch(() => {
       this.tally.writeFailures++;
     });
     return run;
   }
+  private next: Promise<void> | undefined;
 
   private async writeNow(): Promise<void> {
     const dir = dirname(this.file);

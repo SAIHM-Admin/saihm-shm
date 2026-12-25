@@ -1,17 +1,20 @@
 import { FederatedReadPort } from "../saihm_client/federated_port.js";
 import type { IndexEntry, SaihmReadPort } from "../saihm_client/types.js";
-import type { RuleCheckInput, RuleCheckResult } from "../derived/store.js";
+import { ruleCheckResult, type RuleCheckInput, type RuleCheckResult } from "../derived/store.js";
 import { isDerivedLabel } from "../derived/codec.js";
 
 export interface DerivedStoreWiring {
   readonly onSourceErased: (cellId: string) => void | Promise<void>;
-  readonly cascade?: (cellId: string) => Promise<{ readonly forgotten: readonly string[] }>;
+  readonly cascade?: (cellId: string, why?: string, at?: string) => Promise<{ readonly forgotten: readonly string[] }>;
+  noteOrders?(cellIds: readonly string[]): Promise<string>;
+  readonly keepsOrders?: boolean;
   readonly lineageOf?: (cellId: string) => readonly string[] | undefined;
   readonly retirements?: () => ReadonlyMap<string, string>;
-  list?(): Promise<readonly { readonly cellId: string; readonly sources: readonly { readonly cellId: string; readonly fingerprint?: string; readonly version?: string }[] }[]>;
+  list?(): Promise<readonly { readonly cellId: string; readonly sources: readonly { readonly cellId: string; readonly fingerprint?: string; readonly version?: string; readonly order?: string }[] }[]>;
   verify?(cellId: string): Promise<{ readonly status: string } | undefined>;
   ruleCheck?(input: RuleCheckInput): Promise<(RuleCheckResult & { readonly notRun?: string }) | undefined>;
   foundByMark?(index: readonly IndexEntry[]): readonly string[];
+  watchOrders?(watcher: (cellIds: readonly string[], erased: boolean) => void): () => void;
 }
 
 export interface DerivedIdsStatus {
@@ -40,7 +43,25 @@ export function derivedInSessionIds(ds: DerivedStoreWiring, port: SaihmReadPort,
       candidates = [...found];
     }
   };
-  const tellByPort = async (input: RuleCheckInput, pool: readonly string[]): Promise<void> => {
+  const couldHold = (t: string): boolean => {
+    const { issuer, port: own } = ds as { readonly issuer?: unknown; readonly port?: { readonly agentIdHash?: unknown } };
+    const ours = [own?.agentIdHash, issuer].filter((id) => id !== undefined);
+    const states = port.identityOf(t);
+    if (states !== undefined && ours.length > 0 && !ours.includes(states)) return false;
+    return how !== "ambiguous" || candidates.includes(t);
+  };
+  const unjudged = (index: readonly IndexEntry[]): string[] => {
+    const ours = new Set(listed);
+    for (const e of index) {
+      if (!isDerivedLabel(e.label)) continue;
+      const t = tags.find((x) => e.cellId.startsWith(x + sep));
+      if (t === undefined) ours.add(e.cellId);
+      else if (couldHold(t)) ours.add(e.cellId.slice(t.length + sep.length));
+    }
+    const indexed = new Set(index.map((e) => e.cellId));
+    return [...ours].flatMap((id) => [id, ...tags.map((t) => t + sep + id)].filter((form) => indexed.has(form)));
+  };
+  const tellByPort = async (input: RuleCheckInput): Promise<void> => {
     const own = (ds as { readonly port?: { readonly readIndex?: unknown } }).port;
     const left = input.until - performance.now();
     if (typeof own?.readIndex !== "function" || left <= 0) return;
@@ -53,7 +74,7 @@ export function derivedInSessionIds(ds: DerivedStoreWiring, port: SaihmReadPort,
     const theirs = await Promise.race([read, late]).catch(() => undefined).finally(() => clearTimeout(timer));
     if (!Array.isArray(theirs) || theirs.length === 0) return;
     const ownIds = new Set((theirs as readonly (IndexEntry | null)[]).flatMap((e) => (typeof e?.cellId === "string" ? [e.cellId] : [])));
-    const matches = pool.filter((t) => {
+    const matches = tags.filter((t) => {
       const under = new Set(input.index.filter((e) => e.cellId.startsWith(t + sep)).map((e) => e.cellId.slice(t.length + sep.length)));
       return under.size === ownIds.size && [...under].every((id) => ownIds.has(id));
     });
@@ -80,12 +101,12 @@ export function derivedInSessionIds(ds: DerivedStoreWiring, port: SaihmReadPort,
     } catch (e) {
       unlisted = e instanceof Error ? e.message : String(e);
     }
-    for (const e of input.index) if (!hidden.has(e.cellId) && isDerivedLabel(e.label)) hidden.set(e.cellId, `${why}, and it is found by SHM's mark`);
+    for (const id of unjudged(input.index)) if (!hidden.has(id)) hidden.set(id, `${why}, and it is found by SHM's mark`);
     const told = how === "ambiguous" ? `they are found under ${candidates.join(", ")}, and the store's port is no member's` : "the store's port is no member's, and neither its records nor its port's index tell which";
     const notRun =
       `the federation member holding the derived store's summaries could not be told (${told})` +
       `${unlisted !== undefined ? `; the store's records could not be listed (${unlisted})` : ds.list === undefined ? "; the store lists no records" : ""}` +
-      `: every summary the index marks as SHM's, under every member and a colleague's too until that member is known — every form of them is hidden (${hidden.size}), none judged or erased` +
+      `: every summary the index marks as SHM's under a member that could be it (${tags.filter(couldHold).join(", ") || "none"}), a colleague's there too until it is known — every form of them is hidden (${hidden.size}), none judged or erased` +
       " — build the derived store on that member's own port object, the one given to the FederatedReadPort";
     return { hidden, served: new Set(), forgotten: [], gone: new Map(), missing: new Map(), failed: [], held: [], notRun };
   };
@@ -112,12 +133,12 @@ export function derivedInSessionIds(ds: DerivedStoreWiring, port: SaihmReadPort,
     },
     ...(ds.cascade !== undefined
       ? {
-          cascade: async (cellId: string) => {
+          cascade: async (cellId: string, why?: string, at?: string) => {
             const forgotten: string[] = [];
             const failed: unknown[] = [];
             for (const id of await formsOf(cellId)) {
               try {
-                forgotten.push(...(await ds.cascade!(id)).forgotten.map(toSession));
+                forgotten.push(...(await ds.cascade!(id, why, at)).forgotten.map(toSession));
               } catch (e) {
                 failed.push(e);
               }
@@ -127,6 +148,8 @@ export function derivedInSessionIds(ds: DerivedStoreWiring, port: SaihmReadPort,
           },
         }
       : {}),
+    ...(ds.keepsOrders !== undefined ? { keepsOrders: ds.keepsOrders } : {}),
+    ...(ds.noteOrders !== undefined ? { noteOrders: (cellIds: readonly string[]) => ds.noteOrders!([...new Set(cellIds.flatMap((id) => [id, toStore(id)]))]) } : {}),
     ...(ds.lineageOf !== undefined
       ? {
           lineageOf: (cellId: string) => {
@@ -154,13 +177,14 @@ export function derivedInSessionIds(ds: DerivedStoreWiring, port: SaihmReadPort,
     ...(ds.ruleCheck !== undefined
       ? {
           ruleCheck: async (input: RuleCheckInput) => {
-            if (member === undefined) await tellByPort(input, how === "ambiguous" ? candidates : tags);
+            if (member === undefined) await tellByPort(input);
             if (member === undefined) return failClosed(input);
             const own = member + sep;
             const r = await ds.ruleCheck!({
               index: storeView(input.index, own),
               listing: { complete: input.listing.complete, refused: input.listing.refused, commitment: (id: string) => input.listing.commitment(own + id), version: (id: string) => input.listing.version?.(own + id) },
               until: input.until,
+              ...(input.readAt !== undefined ? { readAt: input.readAt } : {}),
             });
             if (r === undefined) return undefined;
             const keys = <V>(m: ReadonlyMap<string, V>): Map<string, V> => new Map([...m].map(([k, v]) => [toSession(k), v] as const));
@@ -168,27 +192,31 @@ export function derivedInSessionIds(ds: DerivedStoreWiring, port: SaihmReadPort,
             const hidden = keys(r.hidden);
             for (const [id, why] of r.hidden) if (!tagged(id)) for (const t of tags) if (t !== member && indexed.has(t + sep + id)) hidden.set(t + sep + id, why);
             for (const id of r.recordedErased ?? []) for (const c of copiesIn(indexed, id)) if (!hidden.has(c)) hidden.set(c, ERASED_COPY);
-            return {
+            const forms = (id: string): readonly string[] => [toSession(id), ...copiesIn(indexed, id)];
+            return ruleCheckResult({
               hidden,
-              served: new Set([...r.served].flatMap((id) => [toSession(id), ...copiesIn(indexed, id)])),
+              served: new Set([...r.served].flatMap(forms)),
               forgotten: r.forgotten.map(toSession),
+              notHeld: r.notHeld?.map(toSession),
               gone: keys(r.gone),
               missing: keys(r.missing),
               failed: r.failed.map((f) => ({ ...f, cellId: toSession(f.cellId) })),
               held: r.held.map(toSession),
-              observedErased: (r.observedErased ?? []).flatMap((id) => [toSession(id), ...copiesIn(indexed, id)]),
-            };
+              observedErased: (r.observedErased ?? []).flatMap(forms),
+              unlisted: r.unlisted && new Map([...r.unlisted].flatMap(([id, of]) => forms(id).map((form) => [form, new Set([...of].flatMap(forms))] as const))),
+              notFound: r.notFound?.map(toSession),
+              foundById: r.foundById?.map(toSession),
+              stillHeld: r.stillHeld?.map(toSession),
+              notKept: r.notKept,
+            });
           },
         }
       : {}),
     ...(ds.foundByMark !== undefined
       ? {
           foundByMark: (index: readonly IndexEntry[]) => {
+            if (member === undefined) return unjudged(index);
             const indexed = new Set(index.map((e) => e.cellId));
-            if (member === undefined) {
-              const marked = index.filter((e) => isDerivedLabel(e.label)).map((e) => e.cellId);
-              return [...new Set([...marked, ...listed.flatMap((id) => tags.filter((t) => indexed.has(t + sep + id)).map((t) => t + sep + id))])];
-            }
             const found = ds.foundByMark!(storeView(index, member + sep)).flatMap((id) => [toSession(id), ...copiesIn(indexed, id)]);
             if (ds.lineageOf === undefined) return found;
             const copies = index.flatMap((e) => {
@@ -199,6 +227,7 @@ export function derivedInSessionIds(ds: DerivedStoreWiring, port: SaihmReadPort,
           },
         }
       : {}),
+    ...(ds.watchOrders !== undefined ? { watchOrders: (watcher: (cellIds: readonly string[], erased: boolean) => void) => ds.watchOrders!((ids, erased) => watcher(ids.flatMap((id) => (tagged(id) ? [id] : [id, ...tags.map((t) => t + sep + id)])), erased)) } : {}),
   };
   return { store, status: () => ({ member, how }) };
 }

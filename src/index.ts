@@ -217,9 +217,10 @@ export type {
 export { buildInjectionContext, countDataBoundaries } from "./answer/index.js";
 export type { AnswerContext } from "./answer/index.js";
 
-export { ProactiveInjector } from "./inject/index.js";
+export { ProactiveInjector, promptCues } from "./inject/index.js";
 export type {
   InjectionBudget,
+  CueGroups,
   InjectionResult,
   InjectedMemory,
 } from "./inject/index.js";
@@ -373,8 +374,8 @@ export type { NumberClaim, NumberVerdict, DriftReport, BuildMismatch } from "./p
 export { ResidentSession, ServiceHandlers, ServiceError, serveHttp, renderInjectionText, RECALL_TEXT_MAX_K, RECALL_TEXT_MAX_CHARS, LatencyRecorder, evaluateServiceLevel, evaluateTierLevel, SERVICE_TIERS } from "./service/index.js";
 export type { ResidentConfig, ResidentHealth, ServiceOptions, ServiceHealth, RecallRequest, RecallResponse, RecallHit, PreactRequest, PreactResponse, ThreadsResponse, HttpServiceOptions, HttpService, ServiceLevel, LatencyStats, ServiceLevelVerdict, TierLevelVerdict } from "./service/index.js";
 
-export { HostHookAdapter, runHostHook, TranscriptCompactionCounter, parseHostEvent, forwardableEvent, sanitizeHostReply, serializeHostReply, hostReply, sessionsUnder, ALL_SESSIONS } from "./host/index.js";
-export type { HostHookAdapterOptions, HostTurnRecord, HostIgnoredInput, HostFlushRecord, HostRankedMemory, HostTurnOutcome, HostChannel, HostEvent, HostEventName, HostHookReply, HostHookClientOptions, HostHookClientOutcome, HostHookTarget, TranscriptCompactionOptions, CompactCountOf, SessionAdmission } from "./host/index.js";
+export { HostHookAdapter, runHostHook, TranscriptCompactionCounter, TranscriptConversation, promptKey, parseHostEvent, forwardableEvent, sanitizeHostReply, serializeHostReply, hostReply, sessionsUnder, ALL_SESSIONS } from "./host/index.js";
+export type { HostHookAdapterOptions, ConversationNow, ConversationOf, ReplyRef, TranscriptConversationOptions, HostTurnRecord, HostIgnoredInput, HostFlushRecord, HostRankedMemory, HostTurnOutcome, HostChannel, HostEvent, HostEventName, HostHookReply, HookPlaces, HostHookClientOptions, HostHookClientOutcome, HostHookTarget, TranscriptCompactionOptions, CompactCountOf, SessionAdmission } from "./host/index.js";
 
 export { assembleHistory, epochsFromHits, renderHistoryReport } from "./history/index.js";
 export type { HistoryHit, HistoryView, HistoryChange, HistoryReport, HistoryVerdict, ViewReason, KnowableAt, AssembleHistoryInput } from "./history/index.js";

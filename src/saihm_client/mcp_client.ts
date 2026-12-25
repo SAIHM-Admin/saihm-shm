@@ -2,7 +2,7 @@ import type {
   ForgetReceipt, IndexEntry, ListingPage, OwnCellRead, RecallAnswer, RecalledBody, RecallOptions, RememberReceipt, SaihmPort, ShareOptions, ShareReceipt,
   ShareRecipient, ShareScope,
 } from "./types.js";
-import { IgnoredParameterError, SaihmTransportError } from "./types.js";
+import { IgnoredParameterError, NoSaihmIdentityError, SaihmTransportError } from "./types.js";
 import { guardContent, guardShare } from "./share_guard.js";
 
 export type McpToolCaller = (toolName: string, args: Readonly<Record<string, unknown>>, opts?: { readonly signal?: AbortSignal }) => Promise<unknown>;
@@ -33,12 +33,36 @@ export type { OwnCellRead } from "./types.js";
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
-const excerpt = (s: string): string => s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, " ").trim().slice(0, 200);
+const cleaned = (s: string): string => s.replace(/[\u0000-\u001f\u007f-\u009f\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]/g, " ").trim();
+
+const excerpt = (s: string): string => {
+  const t = cleaned(s);
+  return t.length > ERROR_TEXT_MAX ? `${t.slice(0, ERROR_TEXT_MAX)}\u2026` : t;
+};
+const ERROR_TEXT_MAX = 1_000;
+
+const NO_IDENTITY_CODE = "no_identity";
+
+const NO_IDENTITY_OPENINGS: readonly string[] = ["No SAIHM memory yet on this device.", "No SAIHM identity is configured and self-join is off"];
+
+const NO_IDENTITY_TEXT_MAX = 10_000;
+
+function noIdentityText(text: string, structured: unknown): string | undefined {
+  const t = cleaned(text);
+  const error = isPlainObject(structured) ? structured["error"] : undefined;
+  if (!(isPlainObject(error) && error["code"] === NO_IDENTITY_CODE) && !NO_IDENTITY_OPENINGS.some((o) => t.startsWith(o))) return undefined;
+  return t.length > NO_IDENTITY_TEXT_MAX ? `${t.slice(0, NO_IDENTITY_TEXT_MAX)}\u2026` : t;
+}
 
 export function unwrapToolResult(raw: unknown, opts: { readonly requireObject?: boolean } = {}): unknown {
   if (!isPlainObject(raw) || !Array.isArray(raw["content"])) return raw;
   const texts = (raw["content"] as unknown[]).filter(isPlainObject).filter((c) => c["type"] === "text" && typeof c["text"] === "string").map((c) => c["text"] as string);
-  if (raw["isError"] === true) throw new SaihmTransportError(`the tool reported an error: ${excerpt(texts[0] ?? "(no text)")}`);
+  if (raw["isError"] === true) {
+    const text = texts[0] ?? "(no text)";
+    const noIdentity = noIdentityText(text, raw["structuredContent"]);
+    if (noIdentity !== undefined) throw new NoSaihmIdentityError(noIdentity);
+    throw new SaihmTransportError(`the tool reported an error: ${excerpt(text)}`);
+  }
   if (isPlainObject(raw["structuredContent"])) return raw["structuredContent"];
   const first = texts[0];
   if (first !== undefined) {

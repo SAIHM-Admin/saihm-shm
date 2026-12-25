@@ -296,6 +296,8 @@ export function packageVersion(root: string): string {
   }
 }
 
+export const START_FREE = "New to SAIHM? Start free: https://github.com/SAIHM-Admin/saihm-mcp-server-pro#start-free--one-command";
+
 export const PRINTABLE_MAX_CHARS = 1000;
 
 function unsafeCodePoint(c: number): boolean {
@@ -365,12 +367,30 @@ export function claudeConfigDir(env: { readonly homeDir: string; readonly claude
   return resolve(c);
 }
 
+export const PROJECT_NAME_MAX = 200;
+
+export function claudeProjectSlugs(projectPath: string, platform: NodeJS.Platform = process.platform): readonly string[] {
+  const named = (path: string): string => {
+    const name = path.replace(/[^A-Za-z0-9]/g, "-");
+    if (name.length <= PROJECT_NAME_MAX) return name;
+    let hash = 0;
+    for (let i = 0; i < path.length; i++) hash = ((hash << 5) - hash + path.charCodeAt(i)) | 0;
+    return `${name.slice(0, PROJECT_NAME_MAX)}-${Math.abs(hash).toString(36)}`;
+  };
+  const names = [named(projectPath), named(projectPath.normalize("NFC"))];
+  return [...new Set(platform === "darwin" ? names.reverse() : names)];
+}
+
 export function claudeProjectSlug(projectPath: string): string {
-  return projectPath.normalize("NFC").replace(/[^A-Za-z0-9]/g, "-");
+  return claudeProjectSlugs(projectPath)[0]!;
+}
+
+export function claudeProjectDirs(claudeDir: string, projectReal: string): readonly string[] {
+  return claudeProjectSlugs(projectReal).map((slug) => join(claudeDir, "projects", slug));
 }
 
 export function claudeProjectDir(claudeDir: string, projectReal: string): string {
-  return join(claudeDir, "projects", claudeProjectSlug(projectReal));
+  return claudeProjectDirs(claudeDir, projectReal)[0]!;
 }
 
 export interface UnresolvedFolder {
@@ -438,6 +458,7 @@ export const HOOK_CLIENT_OPTIONS = {
   "timeout-ms": { type: "string" },
   path: { type: "string" },
   "project-dir": { type: "string" },
+  "say-when-down": { type: "boolean" },
 } as const;
 
 export function parseShmHookCommand(command: string): ShmHookCommand | undefined {
@@ -458,7 +479,7 @@ export function parseShmHookCommand(command: string): ShmHookCommand | undefined
   if (tokens.length < 2) return undefined;
   const [node, client, ...args] = tokens as [string, string, ...string[]];
   if (!client.endsWith("/dist/host/cli.js")) return undefined;
-  let values: { readonly [K in keyof typeof HOOK_CLIENT_OPTIONS]?: string };
+  let values: { readonly [K in keyof typeof HOOK_CLIENT_OPTIONS]?: (typeof HOOK_CLIENT_OPTIONS)[K]["type"] extends "boolean" ? boolean : string };
   try {
     ({ values } = parseArgs({ args, options: HOOK_CLIENT_OPTIONS, strict: true, allowPositionals: false }));
   } catch {

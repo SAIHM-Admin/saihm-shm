@@ -1,3 +1,4 @@
+import { LAST_ANSWER_AFTER_MS } from "../saihm_client/answering.js";
 import { SessionClosedError } from "../retrieval/session_closed.js";
 import { createHash } from "node:crypto";
 import { SupersedeLedger, sharesStatedField, type VersionFloors } from "./supersede.js";
@@ -18,10 +19,23 @@ export const DEFAULT_CACHE_CONFIG: CachingBodySourceConfig = { maxEntries: 4096 
 
 export const PARTIAL_BODY_TTL_MS = 60_000;
 
+export async function unlessOut<T>(p: Promise<T>, out: () => boolean): Promise<T | undefined> {
+  let timer: ReturnType<typeof setInterval> | undefined;
+  const given = new Promise<undefined>((resolve) => {
+    timer = setInterval(() => {
+      if (out()) resolve(undefined);
+    }, LAST_ANSWER_AFTER_MS / 10);
+  });
+  return Promise.race([p, given]).finally(() => clearInterval(timer));
+}
+
 export interface UnstatedTextBound {
   readonly ms: number;
   listedOf(cellId: string): { readonly seq: string | null; readonly commitment: string } | undefined;
   heldSince?(body: RecalledBody): number | undefined;
+  out?(cellId: string): boolean;
+  stands?(cellId: string): boolean;
+  missed?(cellId: string): void;
 }
 
 export interface UnstatedCandidate {
@@ -51,6 +65,7 @@ export class CachingBodySource implements ErasableBodySource {
   private readonly cache = new Map<string, RecalledBody>();
   private readonly partialAt = new Map<string, number>();
   private readonly fullAt = new Map<string, number>();
+  private readonly stoodAt = new WeakMap<RecalledBody, number>();
   private bound: UnstatedTextBound | undefined;
   private unstatedExpired = 0;
   private readonly erased = new Map<string, number>();
@@ -77,6 +92,8 @@ export class CachingBodySource implements ErasableBodySource {
     const resolved = new Map<string, RecalledBody>();
     const missing: string[] = [];
     const missingSeen = new Set<string>();
+    const boundCopies = new Map<string, { readonly copy: RecalledBody; readonly at: number }>();
+    const behind: string[] = [];
     for (const id of cellIds) {
       if (resolved.has(id) || missingSeen.has(id)) continue;
       if (floors?.refuses(id) === true) continue;
@@ -86,8 +103,12 @@ export class CachingBodySource implements ErasableBodySource {
         this.partialAt.delete(id);
         cached = undefined;
       }
-      if (cached !== undefined && this.pastBound(id, cached, t0)) {
+      if (cached !== undefined && this.pastBound(id, cached, t0) && this.bound?.out?.(id) === true) {
+        this.stoodAt.set(cached, t0);
+        behind.push(id);
+      } else if (cached !== undefined && this.pastBound(id, cached, t0)) {
         this.boundDropped.set(id, digestOf(cached.plaintext));
+        boundCopies.set(id, { copy: cached, at: this.fullAt.get(id) ?? Number.NEGATIVE_INFINITY });
         this.cache.delete(id);
         this.fullAt.delete(id);
         this.unstatedExpired++;
@@ -106,11 +127,16 @@ export class CachingBodySource implements ErasableBodySource {
     }
 
     if (resolved.size > 0) this.served("own", clock() - t0);
+    if (behind.length > 0) this.askBehind(behind);
 
     if (missing.length > 0) {
       const t1 = clock();
       const since = this.superseded.stamp();
-      const fetched = await this.inner.fetchByIds(missing, hint);
+      const asking = this.inner.fetchByIds(missing, hint);
+      const copiesOnly = hint?.behind !== true && missing.every((id) => boundCopies.has(id));
+      const answered = copiesOnly ? await unlessOut(asking, () => missing.every((id) => this.bound?.out?.(id) === true)) : await asking;
+      if (answered === undefined) this.landBehind(missing, asking, { t1, floorSince, since, copies: new Map([...boundCopies].map(([id, c]) => [id, c.copy] as const)) });
+      const fetched = answered ?? [];
       const innerMs = clock() - t1;
       const putAt = clock();
       for (const b of fetched) {
@@ -130,6 +156,20 @@ export class CachingBodySource implements ErasableBodySource {
         resolved.set(b.cellId, b);
       }
       if (fetched.length > 0) this.served("inner", innerMs);
+      const bound = this.bound;
+      if (bound !== undefined) {
+        for (const [id, { copy, at }] of boundCopies) {
+          const got = resolved.get(id);
+          if ((got !== undefined && got.partial !== true) || (answered !== undefined && bound.stands?.(id) !== true) || !this.superseded.admits(copy, hitSince)) continue;
+          this.put(id, copy, hitSince, putAt, at);
+          resolved.set(id, copy);
+          if (answered !== undefined) bound.missed?.(id);
+        }
+        for (const id of missing) {
+          const b = resolved.get(id);
+          if (b !== undefined && this.cache.get(id) === b && this.standing(id) && this.pastBound(id, b, putAt)) this.stoodAt.set(b, putAt);
+        }
+      }
       for (const id of hitIds) {
         const b = resolved.get(id);
         if (b !== undefined && !this.superseded.admits(b, hitSince)) resolved.delete(id);
@@ -208,8 +248,60 @@ export class CachingBodySource implements ErasableBodySource {
     const bound = this.bound;
     if (bound === undefined || b.partial === true) return false;
     if (now - (this.fullAt.get(cellId) ?? Number.NEGATIVE_INFINITY) < bound.ms) return false;
+    if (now - (this.stoodAt.get(b) ?? Number.NEGATIVE_INFINITY) < PARTIAL_BODY_TTL_MS && this.standing(cellId)) return false;
     return unstatedText(b, bound);
   }
+
+  private standing(cellId: string): boolean {
+    return this.bound?.out?.(cellId) === true || this.bound?.stands?.(cellId) === true;
+  }
+
+  private askBehind(asked: readonly string[]): void {
+    for (const id of asked) this.owedAsks.add(id);
+    if (this.askingBehind || this.fenced || this.owedAsks.size === 0) return;
+    const ids = [...this.owedAsks];
+    this.owedAsks.clear();
+    const marks = { t1: (this.cfg.clock ?? (() => performance.now()))(), floorSince: this.cfg.floors?.stamp() ?? 0, since: this.superseded.stamp(), copies: new Map(ids.map((id) => [id, this.cache.get(id)] as const)) };
+    this.landBehind(ids, this.inner.fetchByIds(ids, { behind: true }), marks);
+  }
+
+  private landBehind(ids: readonly string[], asking: Promise<readonly RecalledBody[]>, marks: { readonly t1: number; readonly floorSince: number; readonly since: number; readonly copies: ReadonlyMap<string, RecalledBody | undefined> }): void {
+    const { t1, floorSince, since, copies } = marks;
+    const clock = this.cfg.clock ?? (() => performance.now());
+    const floors = this.cfg.floors;
+    this.askingBehind = true;
+    void asking
+      .then((fetched) => {
+        if (this.fenced) return;
+        const full = new Map(fetched.filter((b) => b.partial !== true).map((b) => [b.cellId, b] as const));
+        for (const id of ids) {
+          const was = copies.get(id);
+          const b = full.get(id);
+          if (b === undefined) {
+            if (was === undefined || this.cache.get(id) !== was) continue;
+            if (this.bound?.stands?.(id) === true) this.bound.missed?.(id);
+            else this.evict(id);
+            continue;
+          }
+          if (floors !== undefined) {
+            if (!floors.serves(b, floorSince)) continue;
+            floors.observe(id, b.seq);
+          }
+          if (was !== undefined) this.boundDropped.set(id, digestOf(was.plaintext));
+          const held = this.bound?.heldSince?.(b);
+          this.put(id, b, since, clock(), held !== undefined && held < t1 ? held : t1);
+          this.compareRefetch(b, this.cfg.onTextChanged);
+          if (this.cache.get(id) === b && this.standing(id) && this.pastBound(id, b, clock())) this.stoodAt.set(b, clock());
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.askingBehind = false;
+        this.askBehind([]);
+      });
+  }
+  private askingBehind = false;
+  private readonly owedAsks = new Set<string>();
 
   private put(cellId: string, body: RecalledBody, since: number, at: number, fetchedAt: number): void {
     if (this.cfg.floors !== undefined ? this.cfg.floors.refuses(cellId) : this.erased.has(cellId)) return;

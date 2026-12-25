@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { BodySource } from "../answer/types.js";
 import type { LabelLookup } from "../rerank/reranking_retriever.js";
-import { recallStanding, verifyStandingAnswer } from "./standing_answers.js";
+import { recallStanding, verifyStandingAnswer, type EvidenceRef } from "./standing_answers.js";
 import type {
   FingerprintLookup,
   StandingAnswer,
@@ -36,6 +36,7 @@ export function fingerprintScope(fingerprint: string): FingerprintScope | undefi
 
 export interface FingerprintIndexConfig {
   readonly bodies?: BodySource;
+  readonly unchanged?: (cellId: string, recorded: EvidenceRef) => boolean;
 }
 
 export class ContentFingerprintIndex {
@@ -49,7 +50,9 @@ export class ContentFingerprintIndex {
     cfg: FingerprintIndexConfig = {},
   ) {
     this.bodies = cfg.bodies;
+    this.unchanged = cfg.unchanged;
   }
+  private readonly unchanged: FingerprintIndexConfig["unchanged"];
 
   get stats(): { readonly refreshes: number; readonly bodyFailures: number } {
     return { refreshes: this.refreshes, bodyFailures: this.bodyFailures };
@@ -99,7 +102,10 @@ export class ContentFingerprintIndex {
     }
   }
 
-  readonly lookup: FingerprintLookup = (cellId: string) => this.prints.get(cellId);
+  readonly lookup: FingerprintLookup = (cellId, recorded) => {
+    const now = this.prints.get(cellId);
+    return now !== undefined && recorded !== undefined && now !== recorded.fingerprint && this.unchanged?.(cellId, recorded) === true ? recorded.fingerprint : now;
+  };
 
   forget(cellId: string): void {
     this.prints.delete(cellId);

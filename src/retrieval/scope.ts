@@ -11,6 +11,9 @@ export interface SelectOpts {
   readonly asOfEpoch?: number;
   readonly scope?: Scope;
   readonly excludeRetired?: boolean;
+  readonly pool?: number;
+  readonly words?: ReadonlyMap<string, number>;
+  readonly texts?: boolean;
 }
 
 export function admitsSafely(scope: Scope | undefined, cellId: string): boolean {
@@ -28,6 +31,9 @@ export function withPool(opts: SelectOpts | undefined, maxK: number): SelectOpts
     ...(opts?.asOfEpoch !== undefined ? { asOfEpoch: opts.asOfEpoch } : {}),
     ...(opts?.scope !== undefined ? { scope: opts.scope } : {}),
     ...(opts?.excludeRetired !== undefined ? { excludeRetired: opts.excludeRetired } : {}),
+    ...(opts?.pool !== undefined ? { pool: opts.pool } : {}),
+    ...(opts?.words !== undefined ? { words: opts.words } : {}),
+    ...(opts?.texts !== undefined ? { texts: opts.texts } : {}),
   };
 }
 

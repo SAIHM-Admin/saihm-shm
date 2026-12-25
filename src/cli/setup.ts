@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { closeSync, constants, fchmodSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { MAX_HOST_ITEMS, MAX_HOST_MAX_BYTES, MIN_HOST_HEAD_BYTES } from "../host/adapter.js";
 import { sessionsUnder } from "../host/sessions.js";
@@ -11,6 +11,7 @@ import { writeFileAtomic } from "../store/atomic_write.js";
 import { StateDirExposedError, ensureStateDir } from "../store/state_dir.js";
 import {
   CONFIG_RESET,
+  FORMER_CLIENT_VERSIONS,
   SAIHM_CLIENT_VERSION,
   clientVersionOf,
   describePromptInEffect,
@@ -31,12 +32,14 @@ import {
 import {
   FREE_PLAN_LINE,
   NODE_FLOOR,
+  START_FREE,
   STORE_KEY_BYTES,
   claudeConfigDir,
   claudeConfigDirProblem,
   claudeFolderProblem,
   claudeFolderUnresolved,
-  claudeProjectDir,
+  claudeProjectDirs,
+  claudeProjectSlugs,
   claudeProjectSlug,
   homePaths,
   kernelRealOrUndefined,
@@ -45,6 +48,7 @@ import {
   packageRoot,
   packageVersion,
   parseShmHookCommand,
+  type ShmHookCommand,
   pathFact,
   printable,
   printableLine,
@@ -64,7 +68,9 @@ import {
   type SearchBlocker,
   type UnresolvedFolder,
 } from "./home.js";
-import { probeService } from "./status.js";
+import { hasOwnSetup, repositoryOf, servesFolder } from "./places.js";
+import { homeBefore } from "../host/down_notice.js";
+import { VERSION_UNSAID, probeService, thisVersion } from "./status.js";
 
 const shown = (s: string): string => printable(s);
 const shownJson = (v: string): string => printableQuoted(v);
@@ -152,7 +158,7 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
   if (values["project-dir"] === "") return { ok: false, message: "--project-dir needs a directory" };
   if (values.notes === "") return { ok: false, message: "--notes needs a directory" };
   const sv = values["saihm-version"];
-  if (sv !== undefined && !isClientVersion(sv)) return { ok: false, message: "--saihm-version needs a version such as 0.16.0" };
+  if (sv !== undefined && !isClientVersion(sv)) return { ok: false, message: "--saihm-version needs a version such as 0.17.0" };
   if (values.guidance === true && values["no-guidance"] === true) return { ok: false, message: "--guidance and --no-guidance cannot both be given" };
   if (values["prompt-memories"] === true && values["no-prompt-memories"] === true) return { ok: false, message: "--prompt-memories and --no-prompt-memories cannot both be given" };
   const prompt: { -readonly [K in keyof PromptSettingsChange]: PromptSettingsChange[K] } = {};
@@ -179,7 +185,7 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
       dryRun: values["dry-run"] === true,
       ...(values.notes !== undefined ? { notes: values.notes } : {}),
       mcp: values.mcp === true,
-      sessionStart: false,
+      sessionStart: true,
       ...(sv !== undefined ? { saihmVersion: sv } : {}),
       ...(values.guidance === true ? { guidance: true } : values["no-guidance"] === true ? { guidance: false } : {}),
       ...(Object.keys(prompt).length > 0 ? { prompt } : {}),
@@ -299,6 +305,11 @@ export interface SetupFacts {
   readonly copy: ManifestFact;
   readonly notes?: PathFact;
   readonly defaultNotes?: { readonly path: string; readonly fact: PathFact };
+  readonly strangersMemory?: string;
+  readonly repositoryTop?: string;
+  readonly topSetUp?: boolean;
+  readonly goneProjects?: readonly string[];
+  readonly notesReal?: { readonly recorded?: string; readonly given?: string; readonly byDefault?: string };
   readonly claudeFolders?: {
     readonly current: string;
     readonly currentReal?: string;
@@ -320,13 +331,13 @@ export interface SetupEnv extends SetupBase {
   readonly facts: SetupFacts;
 }
 
-export function defaultNotesPath(base: SetupBase, projectReal: string): string {
-  return join(claudeProjectDir(claudeConfigDir(base), projectReal), "memory");
+export function defaultNotesPaths(base: SetupBase, projectReal: string, top: string | undefined): readonly string[] {
+  return [...new Set([...(top !== undefined ? [top] : []), projectReal])].flatMap((dir) => claudeProjectDirs(claudeConfigDir(base), dir)).map((dir) => join(dir, "memory"));
 }
 
 const ADMISSION_PROBE = "shm-setup-admission-probe";
 
-export function shmSocketsIn(text: string | undefined): string[] {
+function shmCommandsIn(text: string | undefined): ShmHookCommand[] {
   if (text === undefined) return [];
   let root: unknown;
   try {
@@ -334,7 +345,7 @@ export function shmSocketsIn(text: string | undefined): string[] {
   } catch {
     return [];
   }
-  const found = new Set<string>();
+  const found: ShmHookCommand[] = [];
   const hooks = isPlainObject(root) ? root["hooks"] : undefined;
   if (!isPlainObject(hooks)) return [];
   for (const groups of Object.values(hooks)) {
@@ -343,18 +354,30 @@ export function shmSocketsIn(text: string | undefined): string[] {
       if (!isPlainObject(g) || !Array.isArray(g["hooks"])) continue;
       for (const h of g["hooks"] as unknown[]) {
         const shape = isPlainObject(h) && typeof h["command"] === "string" ? parseShmHookCommand(h["command"]) : undefined;
-        if (shape?.socket !== undefined) found.add(shape.socket);
+        if (shape !== undefined) found.push(shape);
       }
     }
   }
-  return [...found];
+  return found;
+}
+
+export const shmSocketsIn = (text: string | undefined): string[] => [...new Set(shmCommandsIn(text).flatMap((c) => (c.socket !== undefined ? [c.socket] : [])))];
+
+const shmProjectsIn = (text: string | undefined): string[] => [...new Set(shmCommandsIn(text).map((c) => c.project))];
+
+export function isStrangersMemory(notes: string, claudeDir: string, projects: readonly string[]): boolean {
+  if (basename(notes) !== "memory" || dirname(dirname(notes)) !== join(claudeDir, "projects")) return false;
+  const name = basename(dirname(notes));
+  return !projects.some((project) => [project, repositoryOf(project)?.top ?? project].some((p) => claudeProjectSlugs(p).includes(name)));
 }
 
 export function observeSetup(t: SetupTargets, base: SetupBase, options?: SetupOptions): SetupFacts {
   const project = pathFact(t.project, { follow: true, real: true });
   const projectReal = project.kind === "dir" ? (project.real ?? t.project) : undefined;
   const claudeKnown = claudeConfigDirProblem(base.claudeConfigDir) === undefined;
-  const dn = projectReal !== undefined && claudeKnown ? defaultNotesPath(base, projectReal) : undefined;
+  const top = projectReal !== undefined ? repositoryOf(projectReal)?.top : undefined;
+  const dns = projectReal !== undefined && claudeKnown ? defaultNotesPaths(base, projectReal, top) : [];
+  const dn = dns.find((path) => pathFact(path, { follow: true }).kind === "dir") ?? dns[0];
   const config = pathFact(t.home.config, { withText: true });
   const parsed = config.kind === "file" && config.text !== undefined && (base.uid === undefined || config.uid === base.uid) ? parseConfig(config.text) : undefined;
   const recorded = parsed?.ok === true ? parsed.config : undefined;
@@ -369,6 +392,14 @@ export function observeSetup(t: SetupTargets, base: SetupBase, options?: SetupOp
     if (!kernelReal.has(dir)) kernelReal.set(dir, kernelRealOrUndefined(dir));
     return kernelReal.get(dir);
   };
+  const realIf = (key: "recorded" | "given" | "byDefault", dir: string | null | undefined): { readonly [K in typeof key]?: string } => {
+    const at = typeof dir === "string" ? kernelRealOf(dir) : undefined;
+    return at !== undefined ? { [key]: at } : {};
+  };
+  const notesReal = { ...realIf("recorded", recorded?.notes), ...realIf("given", t.notes), ...realIf("byDefault", dn) };
+  const gone = projectReal !== undefined ? shmProjectsIn(settings.kind === "file" ? settings.text : undefined).filter((pr) => pr !== projectReal && pathFact(pr, { follow: true }).kind === "absent") : [];
+  const inRepository = projectReal !== undefined && top !== undefined && top !== projectReal && servesFolder(top, projectReal);
+  const topSetUp = inRepository ? hasOwnSetup(top, ["settings.local.json"]) : undefined;
   const sockets = Object.create(null) as Record<string, string>;
   for (const s of [t.home.socket, ...shmSocketsIn(settings.kind === "file" ? settings.text : undefined)]) sockets[s] = socketIdentity(s, kernelRealOf);
   let claudeFolders: SetupFacts["claudeFolders"];
@@ -380,7 +411,8 @@ export function observeSetup(t: SetupTargets, base: SetupBase, options?: SetupOp
     const sameProjects = currentProjects !== undefined && currentProjects === realOf(join(recorded.claudeConfigDir, "projects"));
     const served = projectReal !== undefined && !recorded.projects.includes(projectReal) ? [...recorded.projects, projectReal] : recorded.projects;
     const admitsAll = served.length > 0 && served.every((pr) =>
-      sessionsUnder(claudeProjectDir(recorded.claudeConfigDir, pr))({ sessionId: ADMISSION_PROBE, transcriptPath: join(claudeProjectDir(current, pr), `${ADMISSION_PROBE}.jsonl`) }),
+      claudeProjectDirs(current, pr).every((dir) =>
+        claudeProjectDirs(recorded.claudeConfigDir, pr).some((from) => sessionsUnder(from)({ sessionId: ADMISSION_PROBE, transcriptPath: join(dir, `${ADMISSION_PROBE}.jsonl`) }))),
     );
     claudeFolders = {
       current,
@@ -421,6 +453,11 @@ export function observeSetup(t: SetupTargets, base: SetupBase, options?: SetupOp
     copy: manifestOf(t.app),
     ...(t.notes !== undefined ? { notes: pathFact(t.notes, { follow: true, real: true }) } : {}),
     ...(dn !== undefined ? { defaultNotes: { path: dn, fact: pathFact(dn, { follow: true }) } } : {}),
+    ...(top !== undefined ? { repositoryTop: top } : {}),
+    ...(recorded?.notes != null && projectReal !== undefined && isStrangersMemory(recorded.notes, recorded.claudeConfigDir, [...recorded.projects, projectReal]) ? { strangersMemory: recorded.notes } : {}),
+    notesReal,
+    ...(gone.length > 0 ? { goneProjects: gone } : {}),
+    ...(topSetUp !== undefined ? { topSetUp } : {}),
     ...(claudeFolders !== undefined ? { claudeFolders } : {}),
     ...(claudeKnown ? { claudeUnresolved } : {}),
     sockets,
@@ -518,7 +555,7 @@ const SHM_EVENTS: readonly HookEvent[] = ["UserPromptSubmit", "PreToolUse", "Ses
 export function mergeHookEntries(
   text: string | undefined,
   entries: readonly HookEntry[],
-  own: { readonly project: string; readonly socket: string; readonly sameSocket?: (socket: string) => boolean; readonly command?: string },
+  own: { readonly project: string; readonly socket: string; readonly sameSocket?: (socket: string) => boolean; readonly command?: string; readonly goneProjects?: readonly string[] },
   drop: readonly HookEvent[] = [],
 ): MergeResult {
   const isOwnSocket = own.sameSocket ?? ((s: string): boolean => s === own.socket);
@@ -575,7 +612,8 @@ export function mergeHookEntries(
       for (const h of group["hooks"] as Record<string, unknown>[]) {
         const cmd = h["type"] === "command" && typeof h["command"] === "string" ? h["command"] : undefined;
         const shape = cmd !== undefined ? parseShmHookCommand(cmd) : undefined;
-        const ours = cmd === command || (shape !== undefined && shape.project === own.project && (shape.socket === undefined || isOwnSocket(shape.socket)));
+        const here = shape?.socket !== undefined && isOwnSocket(shape.socket);
+        const ours = cmd === command || (shape !== undefined && (shape.project === own.project ? shape.socket === undefined || here : here && own.goneProjects?.includes(shape.project) === true));
         if (!ours) {
           if (shape?.socket !== undefined && shape.project === own.project) otherSockets.add(shape.socket);
           if (shape?.socket !== undefined && shape.project !== own.project && isOwnSocket(shape.socket)) otherProjects.add(shape.project);
@@ -904,21 +942,45 @@ export function planSetup(env: SetupEnv): SetupPlan {
   const others = projectReal !== undefined ? (existing?.projects ?? []).filter((p) => p !== projectReal && !gone.has(p)) : [];
   const registered = projectReal !== undefined && existing?.projects.includes(projectReal) === true;
   let wanted: string | null | undefined;
+  const left = !registered && others.length === 0 && gone.size > 0 && recorded !== null;
   const notesOpen = f.notes !== undefined && t.notes !== undefined ? othersWritable(f.notes, `--notes: ${shown(t.notes)}`) : undefined;
   if (notesOpen !== undefined) refusals.push(notesOpen);
   if (t.notes !== undefined) {
     if (f.notes?.kind === "dir") wanted = t.notes;
     else refusals.push(`--notes: ${shown(t.notes)} is not a directory`);
   } else if (registered && (recorded !== null || others.length > 0)) {
-    if (recorded !== null) notes.push(`notes: ${shown(recorded)} (already recorded; pass --notes <dir> to change it)`);
+    if (recorded !== null) {
+      const real = f.notesReal;
+      const isOwn = recorded === f.defaultNotes!.path || (real?.recorded !== undefined && real.recorded === real.byDefault);
+      const its = f.defaultNotes!.fact.kind === "dir" ? `, ${shown(f.defaultNotes!.path)}` : "";
+      notes.push(`notes: ${shown(recorded)} (already recorded${isOwn ? "" : `; it is not this project's own Claude Code memory folder${its}`}; pass --notes <dir> to change it)`);
+      if (f.strangersMemory === recorded) {
+        notes.push(`notes: ${shown(recorded)} is the Claude Code memory folder of another project, none of those this SHM home serves (${[...others, projectReal!].map(shown).join(", ")}); unless that is meant, name this project's own with --notes`);
+      }
+    }
   } else if (projectReal !== undefined && f.defaultNotes !== undefined) {
-    if (f.defaultNotes.path !== defaultNotesPath(env, projectReal)) throw new Error("planSetup: the default notes folder was observed for another project");
+    if (!defaultNotesPaths(env, projectReal, f.repositoryTop).includes(f.defaultNotes.path)) throw new Error("planSetup: the default notes folder was observed for another project");
     const defaultOpen = othersWritable(f.defaultNotes.fact, `the notes folder ${shown(f.defaultNotes.path)}`);
     if (defaultOpen !== undefined) refusals.push(defaultOpen);
     const found = f.defaultNotes.fact.kind === "dir" ? f.defaultNotes.path : null;
     if (found === null) notes.push(`notes: no notes folder found (looked for ${shown(f.defaultNotes.path)}); pass --notes <dir> to use a folder of Markdown notes`);
-    wanted = others.length > 0 ? found : (recorded ?? found);
+    wanted = others.length > 0 || left ? found : (recorded ?? found);
+    if (left && wanted !== recorded) {
+      notes.push(
+        `notes: ${shown(recorded!)} was recorded for ${[...gone].map(shown).join(", ")} and is not handed on to this project; if it is meant for this project too (one that was renamed or moved), pass --notes ${shownArg(recorded!)}`,
+      );
+    }
   }
+  if (f.topSetUp !== undefined && projectReal !== undefined) {
+    const top = shown(f.repositoryTop!);
+    notes.push(
+      f.topSetUp
+        ? `project: this folder is part of ${top}, where SHM is set up: its sessions get notes without a setup of their own`
+        : `project: this folder is part of the Git repository ${top}: set up here, SHM works in sessions started in this folder alone; for the whole repository, run shm setup in its top folder instead`,
+    );
+  }
+  const wantedReal = t.notes !== undefined ? f.notesReal?.given : f.notesReal?.byDefault;
+  if (others.length > 0 && typeof wanted === "string" && recorded !== null && wantedReal !== undefined && wantedReal === f.notesReal?.recorded) wanted = recorded;
   let notesThisRun: string | undefined;
   if (wanted !== undefined && others.length > 0 && wanted !== recorded) {
     refusals.push(
@@ -929,10 +991,11 @@ export function planSetup(env: SetupEnv): SetupPlan {
     );
   } else if (wanted !== undefined && wanted !== null) {
     notesThisRun = wanted;
-    const how = t.notes !== undefined ? "from --notes" : "this project's Claude Code memory folder";
+    const how = t.notes !== undefined ? "from --notes" : wanted === f.defaultNotes?.path ? "this project's Claude Code memory folder" : "recorded for this SHM home";
     notes.push(others.length > 0 ? `notes: ${shown(wanted)} (${how}), shared on purpose: every project of this SHM home sees it (${[...others, projectReal!].map(shown).join(", ")})` : `notes: ${shown(wanted)} (${how})`);
   }
-  const saihmVersion = env.options.saihmVersion ?? (existing !== undefined ? clientVersionOf(existing.saihm) : undefined) ?? SAIHM_CLIENT_VERSION;
+  const recordedVersion = existing !== undefined ? clientVersionOf(existing.saihm) : undefined;
+  const saihmVersion = env.options.saihmVersion ?? (recordedVersion !== undefined && !FORMER_CLIENT_VERSIONS.includes(recordedVersion) ? recordedVersion : SAIHM_CLIENT_VERSION);
   const recordedGuidance = existing?.guidance === true;
   const guidance = env.options.guidance ?? recordedGuidance;
   notes.push(
@@ -975,13 +1038,14 @@ export function planSetup(env: SetupEnv): SetupPlan {
     staleEntryNotes(notes, theirs, "guidance", "PreToolUse", "before every tool call");
   }
   if (projectReal !== undefined && sock === undefined && isAbsolute(t.home.socket)) {
-    const kept = existing !== undefined && gone.size > 0 ? { ...existing, projects: existing.projects.filter((p) => !gone.has(p)) } : existing;
+    const kept = existing !== undefined && gone.size > 0 ? { ...existing, projects: existing.projects.filter((p) => !gone.has(p)), ...(left ? { notes: null } : {}) } : existing;
     const next = mergeConfig(kept, { version: env.packageVersion, socket: t.home.socket, project: projectReal, claudeConfigDir: claudeDir, saihmVersion, guidance, ...(prompt !== undefined ? { prompt } : {}), ...(notesThisRun !== undefined ? { notes: notesThisRun } : {}) });
     if (config.kind === "absent") steps.push({ kind: "config", path: t.home.config, status: "create", config: next, expected: null });
     else if (existing !== undefined && configText !== null) steps.push({ kind: "config", path: t.home.config, status: sameConfig(existing, next) ? "unchanged" : "update", config: next, expected: configText });
+    if (existing !== undefined && existing.notes !== null && next.notes !== existing.notes) notes.push("notes: the folder of this SHM home changes; a running shm serve goes on with the old one, for no project that isn't recorded with it, so restart it");
   }
   notes.push(
-    `SAIHM client: the service runs ${`@saihm/mcp-server-pro@${saihmVersion}`}; Claude Code's SAIHM entry should run the same version (SAIHM supports two clients on one identity at the same version; one before 0.16.0 beside a 0.16.0 client re-fetches every memory after each 0.16.0 start and writes an unencrypted copy of the recall cache); ` +
+    `SAIHM client: the service runs ${`@saihm/mcp-server-pro@${saihmVersion}`}${recordedVersion !== undefined && recordedVersion !== saihmVersion ? ` from its next start on, ${recordedVersion} until then` : ""}; Claude Code's SAIHM entry should run the same version (SAIHM supports two clients on one identity at the same version; one before 0.16.0 re-fetches every memory after each start of the service's and writes an unencrypted copy of the recall cache); ` +
       "the service's client takes SAIHM_TIER, SAIHM_PAYMENT_METHOD and SAIHM_SESSION_CACHE from the environment shm serve starts in, and where they are set they must match your own SAIHM client's",
   );
   notes.push(FREE_PLAN_LINE);
@@ -1013,12 +1077,12 @@ export function planSetup(env: SetupEnv): SetupPlan {
     const entries: HookEntry[] = [
       ...(promptNow.enabled ? [last("UserPromptSubmit", undefined)] : []),
       ...(guidance ? [last("PreToolUse", "*")] : []),
-      ...(env.options.sessionStart ? [{ event: "SessionStart" as const, command, timeout: HOOK_TIMEOUT_SECONDS }] : []),
+      ...(env.options.sessionStart && (promptNow.enabled || guidance) ? [{ event: "SessionStart" as const, command: `${command} --say-when-down`, timeout: HOOK_TIMEOUT_SECONDS }] : []),
     ];
     const ids = f.sockets;
     const identity = (s: string): string => (ids !== undefined && Object.prototype.hasOwnProperty.call(ids, s) ? ids[s]! : socketIdentity(s, () => undefined));
-    const own = { project: projectReal, socket: t.home.socket, sameSocket: sameSocketAs(t.home.socket, identity), command };
-    const drop: HookEvent[] = [...(promptNow.enabled ? [] : ["UserPromptSubmit" as const]), ...(guidance ? [] : ["PreToolUse" as const])];
+    const own = { project: projectReal, socket: t.home.socket, sameSocket: sameSocketAs(t.home.socket, identity), command, ...(f.goneProjects !== undefined ? { goneProjects: f.goneProjects } : {}) };
+    const drop: HookEvent[] = [...(promptNow.enabled ? [] : ["UserPromptSubmit" as const]), ...(guidance ? [] : ["PreToolUse" as const]), ...(promptNow.enabled || guidance ? [] : ["SessionStart" as const])];
     const merged = mergeHookEntries(settingsText, entries, own, drop);
     if (!merged.ok) refusals.push(`${settingsShown} ${shown(merged.reason)}; refusing to guess; nothing was changed`);
     else {
@@ -1149,11 +1213,11 @@ export function renderStep(s: SetupStep, done: boolean): string {
           ? `, under matcher ${s.removedMatchers.map((m) => shownJson(m)).join(", ")} (setup keeps one per event, the first, with its matcher; widen that matcher to run SHM before more tools)`
           : " (setup keeps one per event, the first)");
       const parts = [
-        ...(s.added.length > 0 ? [`${w("would add", "added")} entries for ${s.added.join(", ")}`] : []),
+        ...(s.added.length > 0 ? [`${w("would add", "added")} entries for ${s.added.map((e) => (e === "SessionStart" ? "SessionStart (one line at a session start when the service isn't running)" : e)).join(", ")}`] : []),
         ...(s.restored ?? []).map((r) => `${r.event} as SHM's entry there last was: ${matcherShown(r.matcher)}, timeout ${r.timeout} (read from the backup ${shown(r.backup)})`),
         ...(s.replaced.length > 0 ? [`${w("would replace", "replaced")} ${s.replaced.length} SHM ${s.replaced.length === 1 ? "entry" : "entries"} (${[...new Set(s.replaced)].map(shown).join("; ")}; matcher and timeout kept)`] : []),
         ...(s.removals !== undefined ? removalPhrases(s.removals, w) : s.removed > 0 ? [legacyRemoval()] : []),
-        ...s.dropped.map((e) => `${w("would remove", "removed")} SHM's entry for ${e} (${e === "UserPromptSubmit" ? "memories before prompts are off; shm setup --prompt-memories turns them on" : "guidance before tool calls is off; shm setup --guidance turns it on"})`),
+        ...s.dropped.map((e) => `${w("would remove", "removed")} SHM's entry for ${e} (${e === "SessionStart" ? "SHM brings nothing to a session while memories before prompts and guidance are off" : e === "UserPromptSubmit" ? "memories before prompts are off; shm setup --prompt-memories turns them on" : "guidance before tool calls is off; shm setup --guidance turns it on"})`),
       ];
       if (s.status === "create") return `hooks ${shown(s.path)}: ${w("would create", "created")}; ${parts.join("; ")}`;
       const rewrite =
@@ -1241,6 +1305,17 @@ async function copyTree(sourceRoot: string, manifest: FileManifest, dest: string
     const bytes = readFileSync(join(sourceRoot, file.rel));
     if (sha256(bytes) !== file.sha256) throw new SetupApplyError(join(sourceRoot, file.rel), "changed while setup ran; the copy was not installed");
     writeExclusive(to, bytes);
+  }
+}
+
+const recallToolUpdate = (command: string): string =>
+  `recall tool: if you added it to Claude Code with another version of SHM, that version still runs; replace it: claude mcp remove --scope local shm, then the command that this prints: ${command}`;
+
+function olderCopies(appDir: string, version: string): boolean {
+  try {
+    return readdirSync(appDir).some((name) => name !== version && VERSION_DIR.test(name) && !/\.(?:staging|replaced)-/.test(name));
+  } catch {
+    return false;
   }
 }
 
@@ -1431,7 +1506,7 @@ export async function runSetup(argv: readonly string[], ioIn: SetupIo, base: Set
   }
   if (planIsNoop(plan)) {
     for (const s of plan.steps) if (s.kind !== "verify") io.out(renderStep(s, true));
-    await reportService(io, targets.home.socket);
+    await reportService(io, targets.home.socket, dirname(targets.app), base.packageVersion, base.homeDir);
     return 0;
   }
   if (!options.yes) {
@@ -1451,11 +1526,14 @@ export async function runSetup(argv: readonly string[], ioIn: SetupIo, base: Set
     io.err(`shm setup: stopped: ${e instanceof SetupApplyError ? `${shown(e.path)}: ${shown(e.reason)}` : shown((e as Error).message)}`);
     return 1;
   }
-  await reportService(io, targets.home.socket);
+  await reportService(io, targets.home.socket, dirname(targets.app), base.packageVersion, base.homeDir);
   return 0;
 }
 
-async function reportService(io: SetupIo, socket: string): Promise<void> {
+async function reportService(io: SetupIo, socket: string, appDir: string, version: string, homeDir: string): Promise<void> {
   const p = await probeService(socket, 500);
-  io.out(p.answering ? `service: answering on ${shown(socket)}` : `service: not answering on ${shown(socket)}; the hook entries do nothing until it answers there (shm serve)`);
+  const runs = p.answering && p.version !== version ? `; its version: ${p.version ?? VERSION_UNSAID}; to use ${version}, stop it, then run: ${shown(thisVersion(version, socket, homeDir, "serve"))}` : "";
+  if (olderCopies(appDir, version)) io.out(recallToolUpdate(shown(thisVersion(version, socket, homeDir, "setup --mcp"))));
+  io.out(p.answering ? `service: answering on ${shown(socket)}${runs}` : `service: not answering on ${shown(socket)}; until it does, your prompts go on without notes (${shown(homeBefore(socket, homeDir))}shm serve starts it)`);
+  if (!p.answering) io.out(`SHM needs a SAIHM identity (any plan, the free one included). ${START_FREE}`);
 }

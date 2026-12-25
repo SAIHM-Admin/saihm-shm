@@ -241,6 +241,10 @@ export class VersionFloors {
     return this.unconfirmedIds.delete(cellId);
   }
 
+  withholds(cellId: string): boolean {
+    return this.withheldIds.has(cellId) || this.unconfirmedIds.has(cellId);
+  }
+
   unconfirmed(): readonly string[] {
     return [...this.unconfirmedIds];
   }

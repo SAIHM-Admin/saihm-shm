@@ -1,7 +1,7 @@
-import { accessSync, constants, existsSync } from "node:fs";
+import { accessSync, constants, existsSync, readdirSync, readFileSync, unlinkSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { ensureStateDir } from "../store/state_dir.js";
 
@@ -70,6 +70,55 @@ async function writableDir(dir: string): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+const OWN_MODEL_CACHE = /[\\/]shm[\\/]models[\\/]?$|[\\/]node_modules[\\/]@huggingface[\\/]transformers[\\/]/;
+
+export async function loadModelFiles<T>(cacheDir: string | null | undefined, repo: string, load: () => Promise<T>): Promise<T> {
+  try {
+    return await load();
+  } catch (e) {
+    const removed = typeof cacheDir === "string" && OWN_MODEL_CACHE.test(cacheDir) ? removeWrongModelFiles(join(cacheDir, repo)) : 0;
+    if (removed === 0 || typeof cacheDir !== "string") throw e;
+    process.emitWarning(`SHM: what was kept as model files in ${join(cacheDir, repo)} was no model (${removed} removed); downloading them again.`, { code: "SHM_MODEL_FILES" });
+    try {
+      return await load();
+    } catch (again) {
+      if (removeWrongModelFiles(join(cacheDir, repo)) === 0) throw again;
+      throw new Error(`what came for SHM's model files (${repo}) is no model: a network's login page, or a proxy's notice? None of it was kept; start again once https://huggingface.co can be reached`, { cause: again });
+    }
+  }
+}
+
+function isNoModelFile(path: string, bytes: Buffer): boolean {
+  if (/^(?:\u00ef\u00bb\u00bf)?\s*</.test(bytes.subarray(0, 64).toString("latin1"))) return true;
+  if (path.endsWith(".onnx")) return bytes[0] !== 0x08;
+  if (!path.endsWith(".json")) return false;
+  try {
+    const o = JSON.parse(bytes.toString("utf8")) as Record<string, unknown> | null;
+    const name = basename(path);
+    return name === "config.json" ? typeof o?.["model_type"] !== "string" : name === "tokenizer.json" ? typeof o?.["model"] !== "object" : false;
+  } catch {
+    return true;
+  }
+}
+
+function removeWrongModelFiles(dir: string): number {
+  let files: string[];
+  try {
+    files = readdirSync(dir, { recursive: true, withFileTypes: true }).filter((e) => e.isFile() && !e.name.includes(".tmp.")).map((e) => join(e.parentPath, e.name));
+  } catch {
+    return 0;
+  }
+  const quiet = <T>(f: () => T): T | undefined => {
+    try {
+      return f();
+    } catch {
+      return undefined;
+    }
+  };
+  if (!files.some((path) => quiet(() => isNoModelFile(path, readFileSync(path))))) return 0;
+  return files.filter((path) => (path.endsWith(".json") || quiet(() => isNoModelFile(path, readFileSync(path)))) && quiet(() => (unlinkSync(path), true))).length;
 }
 
 async function placeModelCache(lib: typeof import("@huggingface/transformers")): Promise<void> {

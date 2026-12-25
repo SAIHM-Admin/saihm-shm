@@ -2,7 +2,7 @@ export type {
   IndexEntry, RecalledBody, RecallOptions, RecallAnswer, ListingPage, SaihmReadPort,
   SaihmWritePort, SaihmPort, RememberReceipt, ForgetReceipt, ShareScope, ShareRecipient, ShareOptions, ShareReceipt,
 } from "./types.js";
-export { IgnoredParameterError, SaihmTransportError } from "./types.js";
+export { IgnoredParameterError, NoSaihmIdentityError, SaihmTransportError } from "./types.js";
 export { guardShare, guardContent, guardExpiry, hourEpochNow, expiryEpochHoursFromNow, EPOCH_HOUR_MS, MAX_EXPIRY_HOURS_AHEAD } from "./share_guard.js";
 export { InMemorySaihmPort, type InMemorySaihmPortOptions } from "./in_memory_port.js";
 export { McpSaihmClient, unwrapToolResult, type McpClientConfig, type McpToolCaller, type OwnCellRead } from "./mcp_client.js";

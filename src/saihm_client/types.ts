@@ -29,6 +29,13 @@ export interface RecallOptions {
   readonly timeoutMs?: number;
 }
 
+export interface RecallFailing {
+  readonly at: number;
+  readonly ms: number;
+  readonly inARow: number;
+  readonly waiting?: true;
+}
+
 export interface SaihmReadPort {
   readonly tenantId: string;
   readonly agentIdHash?: string | undefined;
@@ -39,6 +46,8 @@ export interface SaihmReadPort {
   labelOfBody?(plaintext: string): string;
   readonly readsCurrent?: boolean;
   readsCurrentFor?(cellId: string): boolean;
+  recallFailing?(cellId: string): RecallFailing | undefined;
+  recallOf?(cellId: string, query: string, opts?: RecallOptions): Promise<RecalledBody[]>;
   recallOwn?(cellId: string): Promise<{ readonly found: OwnCellRead | null; readonly servedBy?: string; readonly asOf?: string }>;
   readShared?(
     sharerAgentIdHash: string,
@@ -113,6 +122,14 @@ export class SaihmTransportError extends Error {
     super(message);
     this.name = "SaihmTransportError";
     if (cause !== undefined) this.cause = cause;
+  }
+}
+
+export class NoSaihmIdentityError extends SaihmTransportError {
+  readonly code = "no-identity" as const;
+  constructor(readonly clientText: string) {
+    super(`the tool reported an error: ${clientText}`);
+    this.name = "NoSaihmIdentityError";
   }
 }
 

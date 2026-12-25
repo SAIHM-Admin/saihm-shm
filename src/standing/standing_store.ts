@@ -220,10 +220,12 @@ export class EncryptedStandingStore {
     return last ? this.conclude(last.seq, text) : false;
   }
 
-  readonly purge = async (cellId: string): Promise<void> => {
+  readonly purge = async (cellId: string): Promise<void> => this.purgeWhere((answer) => answer.evidence.some((r) => r.cellId === cellId));
+
+  readonly purgeWhere = async (drop: (answer: StandingAnswer) => boolean): Promise<void> => {
     await this.load();
     const before = this.entries.length;
-    this.entries = this.entries.filter((e) => !e.answer.evidence.some((r) => r.cellId === cellId));
+    this.entries = this.entries.filter((e) => !drop(e.answer));
     if (this.entries.length !== before) await this.save();
   };
 

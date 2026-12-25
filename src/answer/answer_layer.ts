@@ -10,6 +10,7 @@ import type { RankedHit } from "../retrieval/semantic.js";
 export interface ScoredHit {
   readonly cellId: string;
   readonly score: number;
+  readonly text?: string;
 }
 
 export interface RankRetriever {

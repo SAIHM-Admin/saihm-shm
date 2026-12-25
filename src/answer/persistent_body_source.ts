@@ -2,7 +2,7 @@ import type { RecalledBody } from "../saihm_client/types.js";
 import type { BodyStore } from "../store/body_store.js";
 import { SessionClosedError } from "../retrieval/session_closed.js";
 import { SupersedeLedger, listedDiffers, matchesListed, sharesStatedField, type VersionFloors } from "./supersede.js";
-import { unstatedText, type UnstatedCandidate, type UnstatedTextBound } from "./caching_body_source.js";
+import { PARTIAL_BODY_TTL_MS, unlessOut, unstatedText, type UnstatedCandidate, type UnstatedTextBound } from "./caching_body_source.js";
 import type { BodyFetchHint, BodySource, ErasableBodySource, ServeStep } from "./types.js";
 
 export interface VersionTie {
@@ -219,6 +219,55 @@ export class PersistentBodySource implements ErasableBodySource {
     return true;
   }
 
+  private askBehind(asked: readonly string[], now: number): void {
+    for (const id of asked) {
+      if (now - (this.behindAt.get(id) ?? Number.NEGATIVE_INFINITY) < PARTIAL_BODY_TTL_MS) continue;
+      this.behindAt.set(id, now);
+      this.owedAsks.add(id);
+    }
+    if (this.askingBehind || this.fenced || this.owedAsks.size === 0) return;
+    const ids = [...this.owedAsks];
+    this.owedAsks.clear();
+    this.landBehind(ids, this.inner.fetchByIds(ids), this.mark(ids), now);
+  }
+
+  private landBehind(ids: readonly string[], asking: Promise<readonly RecalledBody[]>, m: FetchMark, now: number): void {
+    this.askingBehind = true;
+    void asking
+      .then(async (fetched) => {
+        const full = new Map(fetched.filter((b) => b.partial !== true && this.servable(b, m)).map((b) => [b.cellId, b] as const));
+        for (const id of ids) {
+          if (full.has(id)) continue;
+          if (this.bound?.stands?.(id) === true) this.bound.missed?.(id);
+          else this.declined.add(id);
+        }
+        const later = new Set<string>();
+        const done = await Promise.all(
+          [...full.values()].map(async (b) => {
+            const was = await this.readCopy(b.cellId, []).catch(() => undefined);
+            const outcome = await this.fill(b, m, later);
+            if (outcome === "filled" && was !== undefined && was.partial !== true && was.plaintext !== b.plaintext) {
+              try {
+                this.opts.onTextChanged?.(b.cellId);
+              } catch {
+              }
+            }
+            return [b.cellId, outcome] as const;
+          }),
+        );
+        for (const o of await this.undoAll(later, done)) this.recordFill(o);
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        this.askingBehind = false;
+        this.askBehind([], now);
+      });
+  }
+  private askingBehind = false;
+  private readonly owedAsks = new Set<string>();
+  private readonly behindAt = new Map<string, number>();
+  private readonly declined = new Set<string>();
+
   private beyondBound(cellId: string, copy: UnstatedCandidate, now: number): boolean {
     const bound = this.bound;
     if (bound === undefined || !unstatedText(copy, bound)) return false;
@@ -291,31 +340,42 @@ export class PersistentBodySource implements ErasableBodySource {
     const ownMs = clock() - t0;
     const resolved = new Map<string, RecalledBody>();
     const staleCopies = new Map<string, string>();
+    const boundCopies = new Map<string, RecalledBody>();
+    const behind: string[] = [];
     const markOf = new Map<string, FetchMark>();
     const missing: string[] = [];
     for (let i = 0; i < uniq.length; i++) {
       const id = uniq[i]!;
       if (this.refused(id)) continue;
       const hit = stored[i];
-      if (hit !== undefined && !this.pastBound(id, hit, t0) && this.servable(hit, atRestMark)) {
+      const past = hit !== undefined && this.pastBound(id, hit, t0);
+      const stands = past && hint?.behind !== true && this.bound?.out?.(id) === true && !this.declined.has(id);
+      if (hit !== undefined && (!past || stands) && this.servable(hit, atRestMark)) {
         this.atRestHits++;
         resolved.set(id, hit);
         markOf.set(id, atRestMark);
         const at = this.fetchedAt.get(id);
-        if (at !== undefined) this.servedFetchedAt.set(hit, at);
+        if (at !== undefined || stands) this.servedFetchedAt.set(hit, at ?? Number.NEGATIVE_INFINITY);
+        if (stands) behind.push(id);
       } else {
         this.misses++;
         missing.push(id);
         if (hit !== undefined && hit.partial !== true) staleCopies.set(id, hit.plaintext);
+        if (hit !== undefined && past) boundCopies.set(id, hit);
       }
     }
 
     if (resolved.size > 0) this.served("own", ownMs);
+    if (behind.length > 0) this.askBehind(behind, t0);
 
     if (missing.length > 0) {
       const t1 = clock();
       const m = this.mark(missing);
-      const fetched = await this.inner.fetchByIds(missing, hint);
+      const asking = this.inner.fetchByIds(missing, hint);
+      const copiesOnly = hint?.behind !== true && missing.every((id) => boundCopies.has(id) && !this.declined.has(id));
+      const answered = copiesOnly ? await unlessOut(asking, () => missing.every((id) => this.bound?.out?.(id) === true)) : await asking;
+      if (answered === undefined) this.landBehind(missing, asking, m, t0);
+      const fetched = answered ?? [];
       if (fetched.length > 0) this.served("inner", clock() - t1);
       const toFill = new Map<string, RecalledBody>();
       for (const b of fetched) {
@@ -330,6 +390,21 @@ export class PersistentBodySource implements ErasableBodySource {
         resolved.set(b.cellId, b);
         markOf.set(b.cellId, m);
         toFill.set(b.cellId, b);
+      }
+      if (boundCopies.size > 0 && this.bound?.stands !== undefined) {
+        for (const [id, copy] of boundCopies) {
+          const got = resolved.get(id);
+          if ((got !== undefined && got.partial !== true) || this.declined.has(id)) continue;
+          if (answered !== undefined && !this.bound.stands(id)) {
+            this.declined.add(id);
+            continue;
+          }
+          if (this.refused(id) || !this.servable(copy, atRestMark)) continue;
+          resolved.set(id, copy);
+          markOf.set(id, atRestMark);
+          this.servedFetchedAt.set(copy, this.fetchedAt.get(id) ?? Number.NEGATIVE_INFINITY);
+          if (answered !== undefined) this.bound.missed?.(id);
+        }
       }
       const fills: Promise<readonly [string, FillOutcome]>[] = [];
       const later = new Set<string>();
@@ -443,6 +518,7 @@ export class PersistentBodySource implements ErasableBodySource {
       }
       this.unlinkOwed.delete(b.cellId);
       this.writtenHere.add(b.cellId);
+      this.declined.delete(b.cellId);
       if (tie !== undefined) this.atRest.set(b.cellId, versionOf(b));
       if (m.at !== undefined) this.fetchedAt.set(b.cellId, m.at);
       else this.fetchedAt.delete(b.cellId);

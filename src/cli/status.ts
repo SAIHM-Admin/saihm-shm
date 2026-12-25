@@ -1,12 +1,14 @@
 import { request } from "node:http";
 import { connect } from "node:net";
-import { readdirSync } from "node:fs";
+import { readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { socketPathProblem } from "../host/socket_path.js";
 import { isPaidSubscriptionTier, isSaihmAccountTier } from "../entitlement/entitlement.js";
-import { FREE_PLAN_LINE, NODE_FLOOR, homePaths, nodeVersionProblem, octal, parseShmHookCommand, pathFact, printable, printableLine, shmHome, stableNodePath, storeKeyProblem } from "./home.js";
+import { homeBefore } from "../host/down_notice.js";
+import { FREE_PLAN_LINE, NODE_FLOOR, homePaths, nodeVersionProblem, octal, packageRoot, packageVersion, parseShmHookCommand, pathFact, printable, printableLine, shmHome, stableNodePath, storeKeyProblem } from "./home.js";
+import { hasOwnSetup, repositoryOf, servesFolder } from "./places.js";
 
 export interface StatusIo {
   out(line: string): void;
@@ -25,7 +27,7 @@ export interface StatusEnv {
 
 export type ServiceProbe =
   | { readonly answering: false; readonly reason: string }
-  | { readonly answering: true; readonly status: number; readonly tier?: string; readonly degraded?: true; readonly hookInputs?: HookInputsSeen };
+  | { readonly answering: true; readonly status: number; readonly tier?: string; readonly version?: string; readonly degraded?: true; readonly lastError?: string; readonly hookInputs?: HookInputsSeen };
 
 export interface HookInputsSeen {
   readonly inputs: number;
@@ -63,15 +65,16 @@ export function hookInputsOf(v: unknown): HookInputsSeen | undefined {
 }
 
 export function hookInputsLine(h: HookInputsSeen): string {
+  const named = (outcome: string): string => (outcome === "ignored" ? "needs no reply" : printable(outcome));
   if (h.inputs === 0) {
     return "hook inputs: none since the service started (a hook that printed nothing never sent its input: its arguments are not valid, its off file exists, its --project-dir is not the session's CLAUDE_PROJECT_DIR, its input is over 8 MiB, was not all read within its --timeout-ms (2,000 ms by default), is not JSON, or is not an event it sends (UserPromptSubmit, PreToolUse and SessionStart only: a Stop hook sends nothing), its socket or port did not answer, its socket's directory is open to group or others (it never dials such a socket), or the hook command failed; or the service did not hand the input to the hook handler: sent to a --path other than /hook, refused, too large, not JSON, or not all in time; or no SHM hook entry sends one: with prompt memories off and guidance off, setup leaves none)";
   }
   const parts = Object.entries(h.byOutcome).map(([outcome, per]) => {
     const reasons = Object.entries(per).filter(([r]) => r !== "-").map(([r, n]) => `${printable(r)} ${n}`);
     const total = Object.values(per).reduce((a, b) => a + b, 0);
-    return reasons.length === 0 ? `${printable(outcome)} ${total}` : `${printable(outcome)}: ${reasons.join(", ")}`;
+    return reasons.length === 0 ? `${named(outcome)} ${total}` : `${named(outcome)}: ${reasons.join(", ")}`;
   });
-  const last = h.last !== undefined ? `; the last at ${printable(h.last.at)}: ${printable(h.last.outcome)}${h.last.reason !== undefined ? ` (${printable(h.last.reason)})` : ""}` : "";
+  const last = h.last !== undefined ? `; the last at ${printable(h.last.at)}: ${named(h.last.outcome)}${h.last.reason !== undefined ? ` (${printable(h.last.reason)})` : ""}` : "";
   return `hook inputs: ${h.inputs} since the service started (${parts.join("; ")})${last}`;
 }
 
@@ -110,17 +113,21 @@ export function probeService(socketPath: string, timeoutMs = 2000): Promise<Serv
         });
         res.on("end", () => {
           let tier: string | undefined;
+          let version: string | undefined;
           let degraded = false;
+          let lastError: string | undefined;
           let hookInputs: HookInputsSeen | undefined;
           try {
             const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
             const o = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
             if (isSaihmAccountTier(o["tier"])) tier = o["tier"];
+            if (typeof o["version"] === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[0-9A-Za-z.-]{1,40})?$/.test(o["version"])) version = o["version"];
             degraded = o["degraded"] === true;
+            if (degraded && typeof o["lastError"] === "string") lastError = o["lastError"];
             hookInputs = hookInputsOf(o["hookInputs"]);
           } catch {
           }
-          done({ answering: true, status, ...(tier !== undefined ? { tier } : {}), ...(degraded ? { degraded: true as const } : {}), ...(hookInputs !== undefined ? { hookInputs } : {}) });
+          done({ answering: true, status, ...(tier !== undefined ? { tier } : {}), ...(version !== undefined ? { version } : {}), ...(degraded ? { degraded: true as const } : {}), ...(lastError !== undefined ? { lastError } : {}), ...(hookInputs !== undefined ? { hookInputs } : {}) });
         });
         res.on("error", () => done({ answering: false, reason: "the answer broke off" }));
       },
@@ -137,10 +144,14 @@ export function probeService(socketPath: string, timeoutMs = 2000): Promise<Serv
   });
 }
 
-export async function statusLines(env: StatusEnv): Promise<string[]> {
+export const VERSION_UNSAID = "not stated (0.40.0 or older, or a service of your own)";
+export const thisVersion = (version: string, socket: string, homeDir: string, args: string): string => `${homeBefore(socket, homeDir)}npx -y @saihm/shm@${version} ${args}`;
+
+export async function statusLines(env: StatusEnv, seen?: { answering?: boolean }): Promise<string[]> {
   const lines: string[] = [];
   const nodeProblem = nodeVersionProblem(env.nodeVersion);
   lines.push(`node: ${printable(env.nodeVersion)} (${nodeProblem === undefined ? `meets the floor ${NODE_FLOOR}` : `below the floor ${NODE_FLOOR}: setup and serve refuse it`})`);
+  lines.push(`shm: ${printable(packageVersion(packageRoot()))} (this command)`);
   const p = homePaths(shmHome(env));
   const home = pathFact(p.home);
   const homeState =
@@ -171,31 +182,44 @@ export async function statusLines(env: StatusEnv): Promise<string[]> {
     }
   }
   const probe = await probeService(p.socket, env.timeoutMs ?? 2000);
+  if (seen !== undefined) seen.answering = probe.answering && probe.status === 200;
   if (!probe.answering) {
     lines.push(`service: not answering on ${printable(p.socket)} (${probe.reason})`);
     lines.push("tier: unknown (the service is not answering)");
   } else {
-    const notes = [...(probe.status === 200 ? [] : [`HTTP ${probe.status}`]), ...(probe.degraded === true ? ["degraded: its last rebuild failed and an older index is serving"] : [])];
+    const notes = [...(probe.status === 200 ? [] : [`HTTP ${probe.status}`]), ...(probe.degraded === true ? ["degraded: its last rebuild failed and an older index is serving; it tries again by itself"] : [])];
     lines.push(`service: answering on ${printable(p.socket)}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`);
+    const own = packageVersion(packageRoot());
+    lines.push(probe.version === own ? `service version: ${own}` : `service version: ${probe.version ?? VERSION_UNSAID}; to use ${printable(own)}, stop the service, then run: ${printable(thisVersion(own, p.socket, env.homeDir, "serve"))}`);
+    if (probe.lastError !== undefined) lines.push(`service: the reason it gives: ${printable(probe.lastError, 600)}`);
     lines.push(probe.tier !== undefined ? `tier: ${probe.tier} (as the service reports it)` : "tier: the service did not report one");
     if (probe.tier !== undefined && !isPaidSubscriptionTier(probe.tier)) lines.push(FREE_PLAN_LINE);
     if (probe.hookInputs !== undefined) lines.push(hookInputsLine(probe.hookInputs));
   }
   const sockets: string[] = [];
-  lines.push(...hookLines(resolve(env.cwd ?? process.cwd(), env.projectDir ?? "."), { path: env.nodePath ?? process.execPath, version: env.nodeVersion }, sockets));
+  lines.push(...hookLines(resolve(env.cwd ?? process.cwd(), env.projectDir ?? "."), { path: env.nodePath ?? process.execPath, version: env.nodeVersion, shm: packageVersion(packageRoot()) }, sockets));
   for (const sock of sockets.filter((x) => x !== p.socket)) {
     const other = await probeService(sock, env.timeoutMs ?? 2000);
-    lines.push(`hooks: their socket ${printable(sock)} is not this SHM home's (${printable(p.home)}); service there: ${other.answering ? "answering" : `not answering (${other.reason}); the hook entries do nothing until it answers there (run shm serve with the XDG_DATA_HOME of that home)`}`);
+    lines.push(`hooks: their socket ${printable(sock)} is not this SHM home's (${printable(p.home)}); service there: ${other.answering ? "answering" : `not answering (${other.reason}); until it does, this project's prompts go on without notes (run shm serve with the XDG_DATA_HOME of that home)`}`);
   }
   return lines;
 }
 
+function realOr(dir: string): string {
+  try { return realpathSync(dir); } catch { return dir; }
+}
+
 const NVM_NODE = /\/versions\/node\/v(\d{1,6}\.\d{1,6}\.\d{1,6})\/bin\/node$/;
 
-export function hookLines(project: string, current: { readonly path: string; readonly version: string }, sockets?: string[]): string[] {
+export function hookLines(project: string, current: { readonly path: string; readonly version: string; readonly shm?: string }, sockets?: string[]): string[] {
   const settings = join(project, ".claude", "settings.local.json");
   const shownSettings = printable(settings);
   const f = pathFact(settings, { withText: true });
+  const here = realOr(project);
+  const top = repositoryOf(here)?.top;
+  if (top !== undefined && top !== here && servesFolder(top, here) && hasOwnSetup(top, ["settings.local.json"])) {
+    return [`hooks: this folder is part of ${printable(top)}, where SHM is set up; Claude Code runs that project's hooks here too`, ...hookLines(top, current, sockets)];
+  }
   if (f.kind === "absent") return [`hooks: ${shownSettings} does not exist (run shm setup in the project)`];
   if (f.kind !== "file" || f.text === undefined) return [`hooks: ${shownSettings} could not be read`];
   let root: unknown;
@@ -225,6 +249,8 @@ export function hookLines(project: string, current: { readonly path: string; rea
   if (commands.length === 0) return [`hooks: ${shownSettings} holds no SHM entries (run shm setup in the project)`, ...unreadableLines];
   const lines = [`hooks: ${shownSettings}: ${commands.length} SHM ${commands.length === 1 ? "entry" : "entries"}`, ...unreadableLines];
   const parsed = commands.map((c) => parseShmHookCommand(c)!);
+  const elsewhere = [...new Set(parsed.map((p) => p.project).filter((p) => p.normalize("NFC") !== here.normalize("NFC")))];
+  if (elsewhere.length > 0) lines.push(`hooks: ${elsewhere.length === new Set(parsed.map((p) => p.project)).size ? "they" : "some"} were made for ${elsewhere.map((p) => printable(p)).join(", ")}, not for this folder, and add nothing to prompts here (after a project was renamed or moved: run shm setup in it)`);
   if (sockets !== undefined) for (const p of parsed) if (p.socket !== undefined && !sockets.includes(p.socket)) sockets.push(p.socket);
   for (const node of [...new Set(parsed.map((p) => p.node))]) {
     const shown = printable(node);
@@ -247,24 +273,32 @@ export function hookLines(project: string, current: { readonly path: string; rea
   }
   for (const client of [...new Set(parsed.map((p) => p.client))]) {
     if (pathFact(client, { follow: true }).kind !== "file") lines.push(`hooks: hook client ${printable(client)} no longer exists; these entries fail on every prompt and tool call (run shm setup again)`);
+    const made = /\/app\/([^/]+)\/dist\/host\/cli\.js$/.exec(client)?.[1];
+    if (made !== undefined && current.shm !== undefined && made !== current.shm) {
+      const newer = made.localeCompare(current.shm, "en", { numeric: true }) > 0;
+      lines.push(`hooks: they run the hook client of SHM ${printable(made)}, ${newer ? `newer than this command (${printable(current.shm)}): run status and setup of SHM ${printable(made)}` : `and this is SHM ${printable(current.shm)}: run its setup in ${printable(here)}`}`);
+    }
   }
   return lines;
 }
 
-export const STATUS_USAGE = "usage: shm status [--project-dir <dir>]   (Node, SHM's home, the store key's presence, the service and its tier, the project's hook entries; always exits 0)";
+export const STATUS_USAGE = "usage: shm status [--project-dir <dir>] [--check]   (Node, SHM's home, the store key's presence, the service and its tier, the project's hook entries; exits 0, with --check 1 while the service isn't answering)";
 
 export async function runStatus(argv: readonly string[], io: StatusIo, env?: StatusEnv): Promise<number> {
   let projectDir: string | undefined;
+  let check = false;
+  const seen: { answering?: boolean } = {};
   try {
-    const { values } = parseArgs({ args: [...argv], options: { "project-dir": { type: "string" }, help: { type: "boolean", short: "h" } }, strict: true, allowPositionals: false });
+    const { values } = parseArgs({ args: [...argv], options: { "project-dir": { type: "string" }, check: { type: "boolean" }, help: { type: "boolean", short: "h" } }, strict: true, allowPositionals: false });
     if (values.help === true) {
       io.out(STATUS_USAGE);
       return 0;
     }
     projectDir = values["project-dir"];
+    check = values.check === true;
   } catch {
     io.out(STATUS_USAGE);
-    return 0;
+    return argv.some((a) => /^--check(?:=|$)/.test(a)) ? 1 : 0;
   }
   try {
     const base: StatusEnv = env ?? {
@@ -275,9 +309,9 @@ export async function runStatus(argv: readonly string[], io: StatusIo, env?: Sta
       uid: typeof process.getuid === "function" ? process.getuid() : undefined,
     };
     const e: StatusEnv = projectDir !== undefined ? { ...base, projectDir } : base;
-    for (const line of await statusLines(e)) io.out(printableLine(line));
+    for (const line of await statusLines(e, seen)) io.out(printableLine(line));
   } catch (err) {
     io.out(printableLine(`status: could not finish (${printable(err instanceof Error ? err.message : String(err))})`));
   }
-  return 0;
+  return check && seen.answering !== true ? 1 : 0;
 }

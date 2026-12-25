@@ -24,6 +24,7 @@ export interface StandingRecorder {
 export interface StandingSurfaceDeps {
   readonly store: StandingRecorder;
   readonly index: ContentFingerprintIndex;
+  readonly versionOf?: (cellId: string, fingerprint: string) => string | undefined;
 }
 
 export interface StandingSurface {
@@ -63,7 +64,9 @@ export async function surfaceStanding(
   const evidence: EvidenceRef[] = [];
   for (const cellId of ids) {
     const fingerprint = deps.index.lookup(cellId);
-    if (fingerprint !== undefined) evidence.push({ cellId, fingerprint });
+    if (fingerprint === undefined) continue;
+    const version = deps.versionOf?.(cellId, fingerprint);
+    evidence.push({ cellId, fingerprint, ...(version !== undefined ? { version } : {}) });
   }
   if (evidence.length === 0) return { candidates };
 

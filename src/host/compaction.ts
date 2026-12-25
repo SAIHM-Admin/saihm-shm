@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, sep } from "node:path";
 import { COMPACT_MARKER } from "../inject/population.js";
 import { AGENT_ID_PATTERN } from "../inject/window.js";
+import { folderReal } from "./sessions.js";
 
 export interface TranscriptCompactionOptions {
   readonly root?: string;
@@ -28,7 +29,7 @@ export class TranscriptCompactionCounter {
     try {
       if (typeof transcriptPath !== "string" || typeof sessionId !== "string" || sessionId === "") return undefined;
       if (!isAbsolute(transcriptPath) || basename(transcriptPath) !== `${sessionId}.jsonl`) return undefined;
-      const rootReal = realpathSync(this.root);
+      const rootReal = folderReal(this.root);
       const underRoot = (p: string): boolean => p.startsWith(rootReal.endsWith(sep) ? rootReal : `${rootReal}${sep}`);
       let target = transcriptPath;
       if (agentId !== undefined) {
@@ -47,7 +48,7 @@ export class TranscriptCompactionCounter {
           lstatSync(target);
           return undefined;
         } catch { }
-        const parent = realpathSync(dirname(target));
+        const parent = folderReal(dirname(target));
         return parent === rootReal || underRoot(parent) ? 0 : undefined;
       }
       if (!underRoot(real)) return undefined;

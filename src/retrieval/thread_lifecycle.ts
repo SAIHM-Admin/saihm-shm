@@ -200,8 +200,9 @@ export class ThreadLifecycleRankRetriever implements RankRetriever {
     };
   }
 
-  private widen(maxK: number | undefined): number {
-    return Math.max(this.poolK, maxK ?? this.poolK);
+  private widen(opts: SelectOpts | undefined): number {
+    const k = opts?.pool ?? this.poolK;
+    return Math.max(k, opts?.maxK ?? k);
   }
 
   private reorder<T extends { readonly cellId: string }>(hits: readonly T[]): readonly T[] {
@@ -219,7 +220,7 @@ export class ThreadLifecycleRankRetriever implements RankRetriever {
 
   async select(query: string, opts?: SelectOpts): Promise<string[]> {
     const maxK = opts?.maxK;
-    const pool = await this.base.select(query, withPool(opts, this.widen(maxK)));
+    const pool = await this.base.select(query, withPool(opts, this.widen(opts)));
     if (pool.length <= 1) return maxK !== undefined ? pool.slice(0, maxK) : pool;
     this.attempts++;
     const reordered = this.reorder(pool.map((cellId) => ({ cellId }))).map((h) => h.cellId);
@@ -228,7 +229,7 @@ export class ThreadLifecycleRankRetriever implements RankRetriever {
 
   private async selectScoredImpl(query: string, opts?: SelectOpts): Promise<readonly ScoredHit[]> {
     const maxK = opts?.maxK;
-    const pool = await this.base.selectScored!(query, withPool(opts, this.widen(maxK)));
+    const pool = await this.base.selectScored!(query, withPool(opts, this.widen(opts)));
     if (pool.length <= 1) return maxK !== undefined ? pool.slice(0, maxK) : pool;
     this.attempts++;
     const reordered = this.reorder(pool);

@@ -14,7 +14,8 @@ export function unreadableConfigRemedy(path: string, fact: Extract<PathFact, { k
   return "a folder on the way to it cannot be searched by this account";
 }
 
-export const SAIHM_CLIENT_VERSION = "0.16.0";
+export const SAIHM_CLIENT_VERSION = "0.17.0";
+export const FORMER_CLIENT_VERSIONS: readonly string[] = ["0.16.0"];
 export const SAIHM_CLIENT_PACKAGE = "@saihm/mcp-server-pro";
 
 export interface SaihmClientSpec {
@@ -238,6 +239,25 @@ export function readConfigFile(path: string, uid?: number): ReadConfig {
   if (f.tooLarge === true || f.notUtf8 === true || f.text === undefined) return { state: "invalid", reason: "it is not readable UTF-8 text of a sane size" };
   const parsed = parseConfig(f.text);
   return parsed.ok ? { state: "ok", config: parsed.config, text: f.text } : { state: "invalid", reason: parsed.reason };
+}
+
+export function projectsNow(path: string, running: ShmConfig, uid?: number): () => readonly string[] {
+  let projects = running.projects;
+  let seen = "";
+  return () => {
+    try {
+      const st = statSync(path, { bigint: true });
+      const mark = `${st.ino} ${st.size} ${st.mtimeNs}`;
+      if (mark === seen) return projects;
+      const now = readConfigFile(path, uid);
+      if (now.state !== "ok") return projects;
+      seen = mark;
+      const same = now.config.notes === running.notes && now.config.claudeConfigDir === running.claudeConfigDir;
+      projects = same ? now.config.projects : now.config.projects.filter((p) => projects.includes(p));
+    } catch {
+    }
+    return projects;
+  };
 }
 
 export async function writeConfigFile(path: string, config: ShmConfig, expected: string | null): Promise<void> {

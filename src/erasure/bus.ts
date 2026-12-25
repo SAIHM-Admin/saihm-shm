@@ -9,6 +9,7 @@ export interface HostLimit {
   readonly cutOff: (listener: ErasureListener, cellIds: readonly string[], running?: Promise<void>) => void;
   readonly failed?: (listener: ErasureListener, cellId: string, e: unknown) => void;
   readonly ahead?: (cellIds: readonly string[]) => Promise<void>;
+  readonly begun?: (cellIds: readonly string[], hosts: readonly ErasureListener[]) => void;
   readonly settled?: (cellIds: readonly string[]) => void;
   readonly delivered?: (listener: ErasureListener, cellId: string) => void;
 }
@@ -73,6 +74,7 @@ export class ErasureBus {
     const batch = cellIds.length === 0 ? [] : [...this.batchListeners];
     const hosts = cellIds.length === 0 ? [] : [...this.hostListeners];
     const limit = host ?? this.hostLimitOf?.();
+    if (hosts.length > 0) limit?.begun?.(cellIds, hosts);
     const batchSettled = Promise.allSettled(batch.map((fn) => (async () => fn(cellIds))()));
     for (const cellId of cellIds) {
       const snapshot = [...this.listeners];

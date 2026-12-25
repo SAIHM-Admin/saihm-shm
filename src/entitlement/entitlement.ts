@@ -1,3 +1,5 @@
+import { NoSaihmIdentityError } from "../saihm_client/types.js";
+
 export const PAID_SUBSCRIPTION_TIERS: readonly string[] = Object.freeze(["PRO", "PRO_FAST", "ENTERPRISE", "ENTERPRISE_FAST"]);
 
 export function isPaidSubscriptionTier(tier: unknown): tier is string {
@@ -14,7 +16,7 @@ export interface SubscriptionSource {
   status(): Promise<unknown>;
 }
 
-export type EntitlementRefusal = "no-source" | "status-failed" | "status-timeout" | "unpaid-tier" | "unknown-tier";
+export type EntitlementRefusal = "no-source" | "no-identity" | "status-failed" | "status-timeout" | "unpaid-tier" | "unknown-tier";
 
 export class EntitlementError extends Error {
   readonly code: EntitlementRefusal;
@@ -50,6 +52,18 @@ export const DEFAULT_ENTITLEMENT_RETRY_DELAY_MS = 1_000;
 
 const PREFIX = "SHM requires a SAIHM account (any plan, the free one included)";
 const TIMED_OUT: unique symbol = Symbol("timed out");
+
+function noIdentityIn(e: unknown): NoSaihmIdentityError | undefined {
+  try {
+    let at: unknown = e;
+    for (let depth = 0; depth < 5 && at instanceof Error; depth++) {
+      if (at instanceof NoSaihmIdentityError) return at;
+      at = (at as { readonly cause?: unknown }).cause;
+    }
+  } catch {
+  }
+  return undefined;
+}
 
 function shown(tier: string): string {
   return JSON.stringify(tier.length > 40 ? `${tier.slice(0, 40)}…` : tier);
@@ -94,6 +108,10 @@ export async function checkEntitlement(source: SubscriptionSource | undefined, o
       tier = reportedStatus !== undefined ? reportedStatus["tier"] : undefined;
       break;
     } catch (e) {
+      const absent = noIdentityIn(e);
+      if (absent !== undefined) {
+        throw new EntitlementError("no-identity", `${PREFIX}; the SAIHM client found no SAIHM identity on this machine. It says: ${absent.clientText}`, undefined, absent);
+      }
       if (attempt < attempts) {
         if (timer !== undefined) clearTimeout(timer);
         timer = undefined;
@@ -105,7 +123,7 @@ export async function checkEntitlement(source: SubscriptionSource | undefined, o
         throw new EntitlementError(
           "status-timeout",
           `${PREFIX}; the SAIHM status call did not answer within ${timeoutMs} ms${tried}, so none could be confirmed. ` +
-            "A first start of the SAIHM MCP server after an install or upgrade can take longer while it downloads: start it once beforehand, or raise entitlementTimeoutMs.",
+            "Check this machine's connection and try again. A first start of the SAIHM MCP server after an install or upgrade can take longer while it downloads: start it once beforehand (in code, entitlementTimeoutMs raises the limit).",
         );
       }
       throw new EntitlementError("status-failed", `${PREFIX}; the SAIHM status call failed${tried}, so none could be confirmed.`, undefined, e);

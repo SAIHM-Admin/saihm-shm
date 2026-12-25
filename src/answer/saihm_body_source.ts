@@ -1,4 +1,5 @@
-import type { IndexEntry, RecalledBody, SaihmReadPort } from "../saihm_client/types.js";
+import type { IndexEntry, RecallFailing, RecalledBody, SaihmReadPort } from "../saihm_client/types.js";
+import { Answering } from "../saihm_client/answering.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
 import type { VersionFloors } from "./supersede.js";
 import type { BodyFetchHint, BodySource } from "./types.js";
@@ -11,9 +12,13 @@ export interface SaihmBodySourceConfig {
 export interface SaihmBodySourceWiring {
   readonly floors?: VersionFloors;
   readonly refusePreview?: (entry: IndexEntry) => boolean;
+  readonly readsCurrent?: (cellId: string) => boolean;
 }
 
 const DEFAULT_RECALL_CONCURRENCY = 4;
+
+export const RECALL_FAILURES_STOP = 3;
+export const SLOW_FAILURE_MS = 1_000;
 
 export class SaihmBodySource implements BodySource {
   private index: Map<string, IndexEntry> | undefined;
@@ -21,6 +26,9 @@ export class SaihmBodySource implements BodySource {
   private readonly erased = new Set<string>();
   private readonly concurrency: number;
   private recallFailures = 0;
+  private readonly answering = new Answering();
+  private indexHung: RecallFailing | undefined;
+  private lastEntries: readonly IndexEntry[] | undefined;
   private tier3Fallbacks = 0;
   private refusedPreviews = 0;
   private generation = 0;
@@ -54,12 +62,18 @@ export class SaihmBodySource implements BodySource {
   async fetchByIds(cellIds: readonly string[], hint?: BodyFetchHint): Promise<RecalledBody[]> {
     const floors = this.wiring.floors;
     const since = floors?.stamp() ?? 0;
-    const { index: idx, forgotten, generation: snapshotGen } = await this.ensureIndex();
+    const began = performance.now();
+    const { index: idx, forgotten, generation: snapshotGen, hung } = await this.ensureIndex();
+    const direct = (id: string): boolean => this.wiring.readsCurrent?.(id) === true;
+    const stop = (id: string): boolean => {
+      const f = this.answering.failures ?? this.portFailing(id);
+      return (hung && !direct(id)) || (f !== undefined && f.waiting !== true && f.at >= began && (f.inARow >= RECALL_FAILURES_STOP || f.ms >= SLOW_FAILURE_MS));
+    };
     const found = new Map<string, RecalledBody>();
     const want = new Set(cellIds.filter((id) => !forgotten.has(id) && !this.refused(id)));
 
     const q = hint?.query?.trim();
-    if (q) {
+    if (q && (!hung || [...want].some(direct))) {
       for (const b of await this.safeRecall(q)) {
         if (want.has(b.cellId) && !found.has(b.cellId)) found.set(b.cellId, b);
       }
@@ -68,8 +82,8 @@ export class SaihmBodySource implements BodySource {
     const misses = [...want].filter((id) => !found.has(id));
     const recalled = await mapWithConcurrency(misses, this.concurrency, async (id) => {
       const label = idx.get(id)?.label?.trim();
-      if (!label) return undefined;
-      return (await this.safeRecall(label)).find((b) => b.cellId === id);
+      if (!label || stop(id)) return undefined;
+      return (await this.safeRecall(label, id)).find((b) => b.cellId === id);
     });
     for (let i = 0; i < misses.length; i++) {
       const hit = recalled[i];
@@ -104,10 +118,35 @@ export class SaihmBodySource implements BodySource {
     this.generation++;
   }
 
-  private async ensureIndex(): Promise<{ readonly index: Map<string, IndexEntry>; readonly forgotten: Set<string>; readonly generation: number }> {
-    if (this.index !== undefined && this.forgotten !== undefined) return { index: this.index, forgotten: this.forgotten, generation: this.installedGeneration };
+  private async ensureIndex(): Promise<{ readonly index: Map<string, IndexEntry>; readonly forgotten: Set<string>; readonly generation: number; readonly hung: boolean }> {
+    if (this.index !== undefined && this.forgotten !== undefined) return { index: this.index, forgotten: this.forgotten, generation: this.installedGeneration, hung: false };
     const began = this.generation;
-    const entries = await this.port.readIndex();
+    const t0 = performance.now();
+    let entries: readonly IndexEntry[];
+    try {
+      entries = await this.answering.wait(() => this.port.readIndex());
+      this.indexHung = undefined;
+      this.lastEntries = entries;
+    } catch (e) {
+      const at = performance.now();
+      const hung = at - t0 >= SLOW_FAILURE_MS && this.port.recallFailing === undefined;
+      this.indexHung = hung ? { at, ms: at - t0, inARow: 1 } : undefined;
+      this.recallFailures++;
+      if (this.lastEntries === undefined) throw e;
+      return { ...this.snapshotOf(this.lastEntries), generation: 0, hung };
+    }
+    const { index, forgotten } = this.snapshotOf(entries);
+    if (began !== this.generation) {
+      this.droppedIndexReads++;
+      return { index, forgotten, generation: began, hung: false };
+    }
+    this.index = index;
+    this.forgotten = forgotten;
+    this.installedGeneration = began;
+    return { index, forgotten, generation: began, hung: false };
+  }
+
+  private snapshotOf(entries: readonly IndexEntry[]): { readonly index: Map<string, IndexEntry>; readonly forgotten: Set<string> } {
     const index = new Map(entries.filter((e) => !e.forgotten).map((e) => [e.cellId, e]));
     const forgotten = new Set(entries.filter((e) => e.forgotten).map((e) => e.cellId));
     const floors = this.wiring.floors;
@@ -116,24 +155,37 @@ export class SaihmBodySource implements BodySource {
       index.delete(id);
       forgotten.add(id);
     }
-    if (began !== this.generation) {
-      this.droppedIndexReads++;
-      return { index, forgotten, generation: began };
-    }
-    this.index = index;
-    this.forgotten = forgotten;
-    this.installedGeneration = began;
-    return { index, forgotten, generation: began };
+    return { index, forgotten };
   }
 
-  private async safeRecall(query: string): Promise<RecalledBody[]> {
+  noteIndex(entries: readonly IndexEntry[]): void {
+    this.lastEntries = entries;
+    this.indexHung = undefined;
+  }
+
+  private async safeRecall(query: string, cellId?: string): Promise<RecalledBody[]> {
     try {
       const opts =
         this.cfg.recallTimeoutMs !== undefined ? { timeoutMs: this.cfg.recallTimeoutMs } : undefined;
-      return await this.port.recallByQuery(query, opts);
+      const got = await this.answering.recall(() => (cellId !== undefined && this.port.recallOf !== undefined ? this.port.recallOf(cellId, query, opts) : this.port.recallByQuery(query, opts)));
+      this.indexHung = undefined;
+      return got;
     } catch {
       this.recallFailures++;
       return [];
+    }
+  }
+
+  recallFailing(cellId: string): RecallFailing | undefined {
+    const failed = this.port.recallFailing !== undefined ? (this.answering.failures ?? this.portFailing(cellId)) : this.answering.failing;
+    return failed ?? (this.wiring.readsCurrent?.(cellId) === true ? undefined : this.indexHung);
+  }
+
+  private portFailing(cellId: string): RecallFailing | undefined {
+    try {
+      return this.port.recallFailing?.(cellId);
+    } catch {
+      return undefined;
     }
   }
 

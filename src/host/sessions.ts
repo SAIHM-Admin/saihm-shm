@@ -1,14 +1,25 @@
 import { lstatSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, normalize, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, normalize, sep } from "node:path";
 
 export interface SessionRef {
   readonly sessionId?: string;
   readonly transcriptPath?: string;
+  readonly projectDir?: string;
 }
 
 export type SessionAdmission = (event: SessionRef) => boolean;
 
 export const ALL_SESSIONS: SessionAdmission = () => true;
+
+export function folderReal(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch (e) {
+    const up = dirname(dir);
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT" || up === dir || lstatSync(dir, { throwIfNoEntry: false }) !== undefined) throw e;
+    return join(folderReal(up), basename(dir));
+  }
+}
 
 export function sessionsUnder(transcriptDir: string): SessionAdmission {
   return (event) => {
@@ -21,7 +32,7 @@ export function sessionsUnder(transcriptDir: string): SessionAdmission {
       let present: ReturnType<typeof lstatSync> | undefined;
       try { present = lstatSync(transcriptPath); } catch { present = undefined; }
       if (present !== undefined && !present.isFile()) return false;
-      return realpathSync(dirname(transcriptPath)) === realpathSync(transcriptDir);
+      return folderReal(dirname(transcriptPath)) === folderReal(transcriptDir);
     } catch {
       return false;
     }

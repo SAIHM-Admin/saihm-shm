@@ -1,12 +1,15 @@
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { buildInjectionContext, fenceSafeId } from "../answer/context.js";
 import type { RecalledBody } from "../saihm_client/types.js";
 import { deriveActionCue, type ActionCueOptions } from "../inject/action_cue.js";
-import { selectNovel, type InjectionCandidate, type InjectionHistory } from "../inject/novelty.js";
+import { typedAndPasted } from "../inject/prompt_cues.js";
+import { selectNovel, type InjectionCandidate, type InjectionHistory, type NoveltyDecision } from "../inject/novelty.js";
 import type { InjectionBudget, InjectionResult } from "../inject/proactive_injector.js";
 import { injectionWindowId } from "../inject/window.js";
 import type { Scope } from "../retrieval/scope.js";
 import { TranscriptCompactionCounter, type CompactCountOf } from "./compaction.js";
+import { TranscriptConversation, promptKey, type ConversationOf, type ReplyRef } from "./conversation.js";
 import type { SessionAdmission } from "./sessions.js";
 import { parseHostEvent, type HostEvent, type HostEventName } from "./event.js";
 import { hostReply, type HostHookReply } from "./reply.js";
@@ -48,6 +51,7 @@ export interface HostHookAdapterOptions {
   readonly overfetch?: number;
   readonly windows?: number;
   readonly compactCountOf?: CompactCountOf;
+  readonly conversationOf?: ConversationOf;
   readonly onTurn?: (record: HostTurnRecord) => void;
   readonly onIgnored?: (input: HostIgnoredInput) => void;
   readonly deadlineMs?: number;
@@ -100,7 +104,7 @@ export interface HostTurnRecord {
   readonly channel: HostChannel;
   readonly eventName: HostEventName;
   readonly outcome: HostTurnOutcome;
-  readonly reason?: "no-session-binding" | "foreign-session" | "empty-cue" | "system-notice" | "disabled" | "no-scope" | "none-cleared" | "all-shown" | "fence-empty" | "over-budget" | "late" | "fault";
+  readonly reason?: "no-session-binding" | "foreign-session" | "empty-cue" | "system-notice" | "agent-report" | "disabled" | "no-scope" | "none-cleared" | "all-shown" | "fence-empty" | "over-budget" | "late" | "fault";
   readonly cue: string;
   readonly scope?: string;
   readonly cleared: number;
@@ -217,11 +221,74 @@ export const HOST_SYSTEM_NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]";
 
 export const HOST_TASK_NOTICE = "<task-notification>";
 
+const HOST_AGENT_REPORT = /^\s*<agent-message\b[^>]*>\s*\[Subagent hand-back\]/;
+
+export function hostWrittenPrompt(prompt: string): "system-notice" | "agent-report" | undefined {
+  const p = prompt.trimStart();
+  if (p.startsWith(HOST_SYSTEM_NOTICE) || p.startsWith(HOST_TASK_NOTICE)) return "system-notice";
+  return HOST_AGENT_REPORT.test(prompt) ? "agent-report" : undefined;
+}
+
 export const SAIHM_CELL_ID_LENGTH = 32;
 
 export const NOTE_NAME_MAX_BYTES = 255;
 export const NOTE_EXTENSION = ".md";
 export const NOTE_MAX_BYTES = 1_048_576;
+
+function comparable(text: string): string {
+  if (!/^---\r?\n/.test(text)) return text;
+  const end = text.indexOf("\n---", 3);
+  return end < 0 ? text : text.slice(0, end).replace(/\nupdated:[^\n]*/gi, "") + text.slice(end);
+}
+const digestOf = (text: string): string => createHash("sha256").update(text).digest("base64url");
+
+function versionShown(m: { readonly text: string; readonly epoch: number; readonly partial?: boolean }, kept: number | undefined): string {
+  if (m.partial === true) return `${m.epoch}`;
+  const text = comparable(m.text);
+  const n = kept === undefined ? text.length : Math.max(0, kept - (m.text.length - text.length));
+  return `${m.epoch}:${digestOf(text.slice(0, n))}:${n}:${kept === undefined ? "whole" : "cut"}`;
+}
+
+function hasShown(m: { readonly text: string; readonly epoch: number; readonly partial?: boolean }, version: string): boolean {
+  const [hour, digest, n, how] = version.split(":");
+  if (m.partial === true) return hour === String(m.epoch);
+  if (digest === undefined) return false;
+  const text = comparable(m.text);
+  const chars = Number(n);
+  return (how === "cut" ? text.length >= chars : text.length === chars) && digestOf(text.slice(0, chars)) === digest;
+}
+
+const MAX_REPLIES_KEPT = 8;
+
+interface ShownWith {
+  readonly replies: readonly ReplyRef[];
+  readonly prompt?: PromptWords;
+}
+
+interface WindowPrompts {
+  readonly of: Map<string, ShownWith>;
+  guess?: readonly string[];
+}
+
+interface PromptWords {
+  readonly typed: string;
+  readonly pasted: string;
+}
+const promptWords = (prompt: string): PromptWords => {
+  const [typed, pasted] = typedAndPasted(prompt).map((text) => text.trimStart().slice(0, 2_000).normalize("NFC").toLowerCase().replace(/\s+/g, " ").trim().slice(0, 500)) as [string, string];
+  return { typed, pasted };
+};
+
+function samePrompt({ typed: a, pasted }: PromptWords, { typed: b, pasted: other }: PromptWords): boolean {
+  if (pasted !== other) return false;
+  if (a === b) return true;
+  const runs = (s: string): Set<string> => new Set(Array.from({ length: Math.max(0, s.length - 2) }, (_, i) => s.slice(i, i + 3)));
+  const [few, many] = [runs(a), runs(b)].sort((x, y) => x.size - y.size) as [Set<string>, Set<string>];
+  if (few.size < 5) return false;
+  let shared = 0;
+  for (const run of few) if (many.has(run)) shared += 1;
+  return shared >= few.size * 0.8;
+}
 
 export function promptReplyFraming(o: {
   readonly maxBytes: number;
@@ -251,10 +318,12 @@ export function promptReplyFraming(o: {
 
 export class HostHookAdapter {
   private readonly windows = new Map<string, InjectionHistory>();
+  private readonly shownWith = new Map<string, WindowPrompts>();
   private readonly held = new WeakMap<object, (finished: boolean) => void>();
   private readonly maxWindows: number;
   private readonly overfetch: number;
   private readonly compactCountOf: CompactCountOf;
+  private readonly conversationOf: ConversationOf | undefined;
   readonly deadlineMs: number;
 
   constructor(private readonly opts: HostHookAdapterOptions) {
@@ -266,6 +335,12 @@ export class HostHookAdapter {
     } else {
       const counter = new TranscriptCompactionCounter();
       this.compactCountOf = (p, s, a) => counter.count(p, s, a);
+    }
+    if (opts.conversationOf !== undefined || opts.compactCountOf !== undefined) {
+      this.conversationOf = opts.conversationOf;
+    } else {
+      const conversation = new TranscriptConversation();
+      this.conversationOf = (p, s, asking) => conversation.now(p, s, asking);
     }
   }
 
@@ -330,7 +405,8 @@ export class HostHookAdapter {
         : deriveActionCue({ name: event.toolName, input: event.toolInput }, this.opts.action?.cue);
       const scoped = { ...base, ...who, cue, ...(scope !== undefined ? { scope: scope.name } : {}) };
       if (cue.trim() === "") { observe({ ...scoped, outcome: "silent", reason: "empty-cue" }); return undefined; }
-      if (event.kind === "prompt" && [HOST_SYSTEM_NOTICE, HOST_TASK_NOTICE].some((m) => cue.trimStart().startsWith(m))) { observe({ ...scoped, outcome: "silent", reason: "system-notice" }); return undefined; }
+      const written = event.kind === "prompt" ? hostWrittenPrompt(cue) : undefined;
+      if (written !== undefined) { observe({ ...scoped, outcome: "silent", reason: written }); return undefined; }
 
       const deadlineAt = Math.min(t0 + this.deadlineMs, replyBy);
       if (performance.now() > deadlineAt) { observe({ ...scoped, outcome: "silent", reason: "late" }); return undefined; }
@@ -346,6 +422,7 @@ export class HostHookAdapter {
         belowFloor: raw.dropped.filter((d) => d.reason === "below-floor").length,
         ...(raw.relevanceFloor !== undefined ? { floor: raw.relevanceFloor } : {}),
       };
+      const followed = event.agentId !== undefined ? undefined : this.conversationOf?.(event.transcriptPath, event.sessionId, event.promptId);
       if (renderable.length === 0) { observe({ ...counts, outcome: "silent", reason: "none-cleared" }); return undefined; }
 
       const windowId = injectionWindowId({
@@ -358,8 +435,30 @@ export class HostHookAdapter {
       });
       const history = windowId === undefined ? undefined : this.windows.get(windowId);
       if (windowId !== undefined && history !== undefined) { this.windows.delete(windowId); this.windows.set(windowId, history); }
-      const candidates: InjectionCandidate[] = renderable.map((m) => ({ cellId: m.cellId, version: m.epoch }));
-      const decision = selectNovel(candidates, history);
+      const conversation = windowId === undefined ? undefined : followed;
+      const takenBack = conversation?.takenBack;
+      const words = event.kind === "prompt" ? promptWords(event.prompt) : undefined;
+      const shownWith = windowId === undefined ? undefined : this.shownWith.get(windowId);
+      const left = (cellId: string): boolean => {
+        const replies = shownWith?.of.get(cellId)?.replies ?? [];
+        return replies.length > 0 && replies.every((reply) => (conversation?.holds(reply) ?? (reply.promptId === undefined || takenBack?.has(reply.promptId) !== true)) === false);
+      };
+      const novelBut = (seenAgain: (cellId: string) => boolean): NoveltyDecision => selectNovel(renderable.map((m) => {
+        const before = history?.shown?.[m.cellId];
+        return { cellId: m.cellId, version: typeof before === "string" && hasShown(m, before) && !seenAgain(m.cellId) ? before : "" };
+      }), history);
+      let decision = novelBut(left);
+      const guess = new Set<string>();
+      if (decision.novel.length === 0 && takenBack !== undefined && shownWith !== undefined && words !== undefined && (shownWith.guess === undefined || shownWith.guess.some((id) => takenBack.has(id)))) {
+        const alike = new Map<PromptWords, boolean>();
+        decision = novelBut((cellId) => {
+          const w = shownWith.of.get(cellId);
+          if (w?.prompt === undefined) return false;
+          if (!alike.has(w.prompt)) alike.set(w.prompt, samePrompt(w.prompt, words));
+          if (alike.get(w.prompt) === true) guess.add(w.replies.at(-1)?.promptId ?? "");
+          return alike.get(w.prompt)!;
+        });
+      }
       const cap = Math.min(posIntElse(cfg?.maxItems, channel === "turn" ? DEFAULT_HOST_TURN_ITEMS : DEFAULT_HOST_ACTION_ITEMS), MAX_HOST_ITEMS);
       const taken = decision.novel.slice(0, cap);
       const funnel = { ...counts, novel: decision.novel.length, suppressed: decision.suppressed.length, windowKnown: windowId !== undefined };
@@ -376,7 +475,7 @@ export class HostHookAdapter {
         return s;
       };
       const maxBytes = byteCap(cfg?.maxBytes);
-      const tooBigRendering = { ctx: { prompt: "", cellIds: [] as string[], blockCount: 0, neutralized: false, nonce: "" }, additionalContext: "", bytes: Number.POSITIVE_INFINITY, cut: 0, texts: [] as string[], counted: [] as (number | undefined)[] };
+      const tooBigRendering = { ctx: { prompt: "", cellIds: [] as string[], blockCount: 0, neutralized: false, nonce: "" }, additionalContext: "", bytes: Number.POSITIVE_INFINITY, cut: 0, head: undefined as number | undefined, texts: [] as string[], counted: [] as (number | undefined)[] };
       const render = (list: readonly InjectionCandidate[], head: number | undefined, empty = false) => {
         if (head === undefined && !empty) {
           let sum = 0;
@@ -413,7 +512,7 @@ export class HostHookAdapter {
           windowKnown: windowId !== undefined, cut, maxBytes, neutralized: ctx.neutralized, dropped: raw.injected.length - renderable.length,
         });
         const additionalContext = ctx.prompt === "" ? "" : `${audit}\n${ctx.prompt}`;
-        return { ctx, additionalContext, bytes: Buffer.byteLength(additionalContext, "utf8"), cut, texts: bodies.map((b) => b.plaintext), counted };
+        return { ctx, additionalContext, bytes: Buffer.byteLength(additionalContext, "utf8"), cut, texts: bodies.map((b) => b.plaintext), counted, head };
       };
 
       let count = taken.length;
@@ -469,12 +568,22 @@ export class HostHookAdapter {
         cut: r.cut, deferred: taken.length - shown.length, maxBytes,
       });
       const onScreen = shown;
+      const keptOf = (m: { readonly text: string }): number | undefined => (r.head !== undefined && sizeOf(m).bytes > r.head ? utf8Head(m.text, r.head).length : undefined);
       const flushBase = { channel, eventName: event.eventName, ...who, shownIds };
       const record = (flushed: boolean): void => {
         const late = performance.now() > deadlineAt;
         if (windowId !== undefined && !late) {
-          const recorded = selectNovel(onScreen, this.windows.get(windowId));
+          const now = this.windows.get(windowId);
+          const recorded = selectNovel(onScreen.map(({ cellId }) => ({ cellId, version: versionShown(byId.get(cellId)!, keptOf(byId.get(cellId)!)) })), now);
           if (recorded.next !== undefined) this.remember(windowId, recorded.next);
+          const prompts = this.shownWith.get(windowId);
+          const given: ReplyRef = { nonce: r.ctx.nonce, at: performance.now(), ...(event.promptId !== undefined ? { promptId: event.promptId } : {}), ...(event.kind === "prompt" ? { prompt: promptKey(event.prompt) } : {}) };
+          for (const { cellId } of onScreen) {
+            const same = guess.size > 0 || now?.shown?.[cellId] === versionShown(byId.get(cellId)!, keptOf(byId.get(cellId)!));
+            const still = same ? (prompts?.of.get(cellId)?.replies ?? []).slice(1 - MAX_REPLIES_KEPT) : [];
+            prompts?.of.set(cellId, { replies: [...still, given], ...(words !== undefined ? { prompt: words } : {}) });
+          }
+          if (guess.size > 0 && prompts !== undefined) prompts.guess = [...guess];
         }
         const outcome = windowId === undefined
           ? { recorded: false, reason: "no-window" as const }
@@ -517,10 +626,12 @@ export class HostHookAdapter {
   private remember(windowId: string, history: InjectionHistory): void {
     this.windows.delete(windowId);
     this.windows.set(windowId, history);
+    if (!this.shownWith.has(windowId)) this.shownWith.set(windowId, { of: new Map() });
     while (this.windows.size > this.maxWindows) {
       const oldest = this.windows.keys().next().value;
       if (oldest === undefined) break;
       this.windows.delete(oldest);
+      this.shownWith.delete(oldest);
     }
   }
 }

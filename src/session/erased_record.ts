@@ -6,6 +6,7 @@ export const ERASED_PAYLOAD_VERSION = 2;
 export const ERASED_PART_NAME = "erased.record";
 export const MAX_ERASED_PAYLOAD_BYTES = 12 * 1024 * 1024;
 export const MAX_NAMED_PAYLOAD_BYTES = 3 * 1024 * 1024;
+export const MAX_ABSENT_PAYLOAD_BYTES = 512 * 1024;
 const namedBytes = (cellId: string): number => Buffer.byteLength(JSON.stringify(cellId), "utf8") + 1;
 const MAX_FLOOR_DIGITS = 40;
 const CELL_OVERHEAD_BYTES = 160 + MAX_FLOOR_COMMITMENTS * 67 + 2;
@@ -39,6 +40,7 @@ const sameTie = (a: EntryTie, b: EntryTie): boolean => a.labelHash === b.labelHa
 export interface NamedSet {
   readonly of: string | null;
   readonly ids: ReadonlySet<string>;
+  readonly absent?: ReadonlySet<string>;
 }
 
 function decodeNamed(nm: unknown): NamedSet | undefined | string {
@@ -58,7 +60,15 @@ function decodeNamed(nm: unknown): NamedSet | undefined | string {
     bytes += namedBytes(x);
   }
   if (bytes > MAX_NAMED_PAYLOAD_BYTES) return `the named ids are more than ${MAX_NAMED_PAYLOAD_BYTES} bytes`;
-  return { of: of as string | null, ids };
+  const gone = n["absent"];
+  if (gone === undefined) return { of: of as string | null, ids };
+  if (!Array.isArray(gone)) return "named.absent is not an array";
+  const absent = new Set<string>();
+  for (const x of gone as unknown[]) {
+    if (typeof x !== "string" || !ids.has(x) || absent.has(x)) return "an absent id is not a named one, or repeats";
+    absent.add(x);
+  }
+  return { of: of as string | null, ids, absent };
 }
 
 export function decodeErasedPayload(payload: Uint8Array): { readonly complete: boolean; readonly cells: Map<string, CellRecord>; readonly named?: NamedSet } | string {
@@ -125,7 +135,7 @@ export function newerErasedPayloadVersion(payload: Uint8Array): number | undefin
 
 export function encodeErasedPayload(complete: boolean, cells: ReadonlyMap<string, CellRecord>, named?: NamedSet): Uint8Array {
   const list = [...cells].map(([id, r]) => [id, r.floor ?? null, r.proven === undefined ? null : [r.proven.labelHash, r.proven.epoch, r.proven.byteSize], r.floor === undefined ? [] : r.floorCommitments]);
-  const kept = named !== undefined && named.ids.size > 0 ? { named: { of: named.of, ids: [...named.ids] } } : {};
+  const kept = named !== undefined && named.ids.size > 0 ? { named: { of: named.of, ids: [...named.ids], ...(named.absent !== undefined && named.absent.size > 0 ? { absent: [...named.absent] } : {}) } } : {};
   return Buffer.from(JSON.stringify({ v: ERASED_PAYLOAD_VERSION, complete, cells: list, ...kept }), "utf8");
 }
 
@@ -156,6 +166,9 @@ export class ErasedRecord {
   private named = new Set<string>();
   private namedByteCount = 0;
   namedNotKept = 0;
+  private readonly absent = new Set<string>();
+  private absentByteCount = 0;
+  private readonly absentOver = new Set<string>();
   private rebuildable = false;
   private rebuilt: "owed" | "written" | undefined;
   private heldErasures = 0;
@@ -203,6 +216,7 @@ export class ErasedRecord {
       r.namedOf = d.named.of;
       r.named = new Set(d.named.ids);
       for (const id of r.named) r.namedByteCount += namedBytes(id);
+      for (const id of d.named.absent ?? []) r.setAbsent(id, true);
     }
     return r;
   }
@@ -245,6 +259,40 @@ export class ErasedRecord {
     if (tag) this.namedOf = identity;
     if ((added > 0 || tag) && (!this.namedUnknown || this.rebuilt !== undefined)) this.dirty = true;
     return added;
+  }
+
+  absentIds(): ReadonlySet<string> {
+    return this.absent;
+  }
+
+  get absentNotKept(): number {
+    return this.absentOver.size;
+  }
+
+  noteAnswer(cellIds: Iterable<string>, there: boolean): boolean {
+    let changed = false;
+    for (const id of cellIds) if (this.setAbsent(id, !there)) changed = true;
+    if (changed && (!this.namedUnknown || this.rebuilt !== undefined)) this.dirty = true;
+    return changed;
+  }
+
+  private setAbsent(id: string, absent: boolean): boolean {
+    if (!absent) this.absentOver.delete(id);
+    if (absent === this.absent.has(id) || (absent && !this.named.has(id))) return false;
+    const b = namedBytes(id);
+    if (!absent) {
+      this.absent.delete(id);
+      this.absentByteCount -= b;
+      return true;
+    }
+    if (this.absentByteCount + b > MAX_ABSENT_PAYLOAD_BYTES) {
+      this.absentOver.add(id);
+      return false;
+    }
+    this.absentOver.delete(id);
+    this.absent.add(id);
+    this.absentByteCount += b;
+    return true;
   }
 
   rebuildFromListing(omitted: Iterable<string>): boolean {
@@ -382,7 +430,7 @@ export class ErasedRecord {
   }
 
   encode(): Uint8Array {
-    return encodeErasedPayload(this.completeFlag, this.cells, { of: this.namedOf, ids: this.named });
+    return encodeErasedPayload(this.completeFlag, this.cells, { of: this.namedOf, ids: this.named, absent: this.absent });
   }
 
   flush(): Promise<void> {
@@ -401,7 +449,7 @@ export class ErasedRecord {
       this.dirty = false;
       const rebuilding = this.rebuilt === "owed";
       try {
-        await this.store.saveErased(encodeErasedPayload(this.completeFlag, this.cells, { of: this.namedOf, ids: this.named }));
+        await this.store.saveErased(encodeErasedPayload(this.completeFlag, this.cells, { of: this.namedOf, ids: this.named, absent: this.absent }));
         if (rebuilding) this.rebuilt = "written";
       } catch (e) {
         this.dirty = true;

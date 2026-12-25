@@ -5,8 +5,11 @@ import type { LabelLookup } from "./reranking_retriever.js";
 import { DEFAULT_RERANK } from "./reranking_retriever.js";
 import type { RankedHit } from "../retrieval/semantic.js";
 import { SessionClosedError } from "../retrieval/session_closed.js";
+import { holding, wordsOf } from "../retrieval/words.js";
 
 export type PoolTextSource = (cellIds: readonly string[]) => Promise<Map<string, string>>;
+
+const OWN_WORDS = 4;
 
 export class RerankingRankRetriever implements RankRetriever {
   private readonly rerankK: number;
@@ -50,24 +53,38 @@ export class RerankingRankRetriever implements RankRetriever {
     return typeof raw === "number" && Number.isFinite(raw) ? raw : Number.NEGATIVE_INFINITY;
   }
 
-  private async rankPool(query: string, pool: string[]): Promise<ScoredHit[]> {
+  private async rankPool(query: string, pool: string[], opts?: SelectOpts): Promise<ScoredHit[]> {
     const candidates = await this.candidateTexts(pool);
-    const scores = await this.reranker.score(query, candidates);
+    const scores = opts?.words === undefined ? await this.reranker.score(query, candidates) : await this.scoreWithWords(query, candidates, opts.words);
     return pool
       .map((cellId, i) => ({ cellId, s: RerankingRankRetriever.coerce(scores[i]), i }))
       .sort((a, b) => b.s - a.s || a.i - b.i)
-      .map((o) => ({ cellId: o.cellId, score: o.s }));
+      .map((o) => ({ cellId: o.cellId, score: o.s, ...(opts?.texts === true ? { text: candidates[o.i]!.text } : {}) }));
+  }
+
+  private async scoreWithWords(query: string, candidates: readonly { cellId: string; text: string }[], words: ReadonlyMap<string, number>): Promise<number[]> {
+    const asked = new Map<string, number[]>(), scores: number[] = [], said = new Set(wordsOf(query)), held = holding(words);
+    for (const [i, { text }] of candidates.entries()) {
+      const cue = held(text).own.filter((w) => !said.has(w)).slice(0, OWN_WORDS).concat(query).join(" ");
+      asked.set(cue, [...(asked.get(cue) ?? []), i]);
+    }
+    await Promise.all([...asked].map(async ([cue, of]) => { for (const [k, s] of (await this.reranker.score(cue, of.map((i) => candidates[i]!))).entries()) scores[of[k]!] = s; }));
+    return scores;
+  }
+
+  private poolK(opts: SelectOpts | undefined): number {
+    const k = opts?.pool ?? this.rerankK;
+    return Math.max(k, opts?.maxK ?? k);
   }
 
   async select(query: string, opts?: SelectOpts): Promise<string[]> {
     const maxK = opts?.maxK;
-    const poolK = Math.max(this.rerankK, maxK ?? this.rerankK);
-    const pool = await this.base.select(query, withPool(opts, poolK));
+    const pool = await this.base.select(query, withPool(opts, this.poolK(opts)));
     const bound = (ids: string[]) => (maxK !== undefined ? ids.slice(0, maxK) : ids);
     if (pool.length <= 1) return bound(pool);
     this.attempts++;
     try {
-      return bound((await this.rankPool(query, pool)).map((h) => h.cellId));
+      return bound((await this.rankPool(query, pool, opts)).map((h) => h.cellId));
     } catch (err) {
       if (err instanceof SessionClosedError) throw err;
       this.fallbacks++;
@@ -85,8 +102,7 @@ export class RerankingRankRetriever implements RankRetriever {
       );
     }
     const maxK = opts?.maxK;
-    const poolK = Math.max(this.rerankK, maxK ?? this.rerankK);
-    const pool = await baseFn.call(this.base, query, withPool(opts, poolK));
+    const pool = await baseFn.call(this.base, query, withPool(opts, this.poolK(opts)));
     const bound = (hs: readonly RankedHit[]) => (maxK !== undefined ? hs.slice(0, maxK) : hs);
     if (pool.length <= 1) return bound(pool);
     this.attempts++;
@@ -94,6 +110,7 @@ export class RerankingRankRetriever implements RankRetriever {
       const order = await this.rankPool(
         query,
         pool.map((h) => h.cellId),
+        opts,
       );
       const byId = new Map(pool.map((h) => [h.cellId, h]));
       return bound(order.map((o) => byId.get(o.cellId)!));
@@ -107,13 +124,12 @@ export class RerankingRankRetriever implements RankRetriever {
 
   async selectScored(query: string, opts?: SelectOpts): Promise<readonly ScoredHit[]> {
     const maxK = opts?.maxK;
-    const poolK = Math.max(this.rerankK, maxK ?? this.rerankK);
-    const pool = await this.base.select(query, withPool(opts, poolK));
+    const pool = await this.base.select(query, withPool(opts, this.poolK(opts)));
     if (pool.length === 0) return [];
     const bound = (hits: ScoredHit[]) => (maxK !== undefined ? hits.slice(0, maxK) : hits);
     this.attempts++;
     try {
-      return bound(await this.rankPool(query, pool));
+      return bound(await this.rankPool(query, pool, opts));
     } catch (err) {
       if (err instanceof SessionClosedError) throw err;
       this.fallbacks++;

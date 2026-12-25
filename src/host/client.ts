@@ -1,11 +1,16 @@
 import { existsSync, readFileSync, readlinkSync, statSync } from "node:fs";
 import { request } from "node:http";
 import { connect } from "node:net";
-import { dirname, isAbsolute } from "node:path";
-import { forwardableEvent, type HostEventName } from "./event.js";
+import { basename, dirname, isAbsolute } from "node:path";
+import { HOOK_PROJECT_FIELD, forwardableEvent, type HostEventName } from "./event.js";
 import { sanitizeHostReply, serializeHostReply } from "./reply.js";
 import { forwardableSessionStart } from "./session_start_event.js";
 import { socketPathProblem } from "./socket_path.js";
+
+export interface HookPlaces {
+  readonly servesFolder: (project: string, startedIn: string) => boolean;
+  readonly isPlaceOf: (project: string, name: string, known: readonly string[]) => boolean;
+}
 
 export type HostHookTarget = { readonly port: number } | { readonly socketPath: string };
 
@@ -19,8 +24,10 @@ export interface HostHookClientOptions {
   readonly maxReplyBytes?: number;
   readonly offFile?: string;
   readonly projectDir?: string;
+  readonly places?: () => Promise<HookPlaces>;
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly monoClock?: () => string | undefined;
+  readonly whenDown?: () => string | undefined | Promise<string | undefined>;
 }
 
 export type HostHookClientOutcome =
@@ -185,7 +192,10 @@ function unsafeSocketDir(socketPath: string): boolean {
 export async function runHostHook(opts: HostHookClientOptions): Promise<HostHookClientOutcome> {
   try {
     if (typeof opts.offFile === "string" && opts.offFile !== "" && existsSync(opts.offFile)) return "off";
-    if (opts.projectDir !== undefined && (opts.env ?? process.env)["CLAUDE_PROJECT_DIR"]?.normalize("NFC") !== opts.projectDir.normalize("NFC")) return "foreign-project";
+    const startedIn = (opts.env ?? process.env)["CLAUDE_PROJECT_DIR"];
+    if (opts.projectDir !== undefined && startedIn?.normalize("NFC") !== opts.projectDir.normalize("NFC")) {
+      if (startedIn === undefined || startedIn === "" || (await opts.places?.())?.servesFolder(opts.projectDir, startedIn) !== true) return "foreign-project";
+    }
     const target = checkTarget(opts.target);
     const path = opts.path ?? "/hook";
     if (target === undefined || !/^\/[A-Za-z0-9._~\/-]*$/.test(path)) return "bad-options";
@@ -202,10 +212,22 @@ export async function runHostHook(opts: HostHookClientOptions): Promise<HostHook
     }
     const forward = forwardableEvent(payload) ?? forwardableSessionStart(payload);
     if (forward === undefined) return "not-an-event";
+    if (opts.projectDir !== undefined && opts.places !== undefined && typeof forward["transcript_path"] === "string") {
+      const folder = basename(dirname(forward["transcript_path"]));
+      const own = [opts.projectDir, opts.projectDir.normalize("NFC")].map((dir) => dir.replace(/[^A-Za-z0-9]/g, "-"));
+      const known = [startedIn, (payload as { readonly cwd?: unknown }).cwd].filter((dir) => typeof dir === "string");
+      if (!own.includes(folder) && (await opts.places()).isPlaceOf(opts.projectDir, folder, known)) forward[HOOK_PROJECT_FIELD] = opts.projectDir;
+    }
     const eventName = forward["hook_event_name"] as HostEventName | "SessionStart";
     const maxReply = posIntElse(opts.maxReplyBytes, 1024 * 1024);
     const ex = await post(target, path, JSON.stringify(forward), timeoutMs, maxReply, clockToSend(opts.monoClock ?? monoClockId));
-    if (typeof ex === "string") return ex;
+    if (typeof ex === "string") {
+      if (ex === "unreachable" && eventName === "SessionStart" && opts.whenDown !== undefined && forward["source"] !== "clear" && forward["source"] !== "compact") {
+        const said = await opts.whenDown();
+        if (typeof said === "string" && said !== "") opts.output.write(`${JSON.stringify({ systemMessage: said })}\n`);
+      }
+      return ex;
+    }
     if (ex.status === 204 || (ex.status === 200 && ex.text.trim() === "")) return "no-reply";
     if (ex.status !== 200) return "refused-status";
     let parsed: unknown;

@@ -37,6 +37,7 @@ export type ServeStep = "own" | "inner";
 
 export interface BodyFetchHint {
   readonly query?: string;
+  readonly behind?: boolean;
 }
 
 export interface AbstentionConfig {

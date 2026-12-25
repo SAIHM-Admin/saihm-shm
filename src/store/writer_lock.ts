@@ -1,4 +1,4 @@
-import { open, readFile, realpath, unlink } from "node:fs/promises";
+import { open, readFile, realpath, stat, unlink } from "node:fs/promises";
 import { writeFileAtomic } from "./atomic_write.js";
 import { ensureStateDir } from "./state_dir.js";
 import { readFileSync, readlinkSync, unlinkSync } from "node:fs";
@@ -155,6 +155,48 @@ export async function acquireWriterLock(dir: string, opts: WriterLockOptions = {
   const holder: WriterLockHolder = { pid, host, startedAt: (opts.now?.() ?? new Date()).toISOString(), nonce: randomBytes(8).toString("hex"), ...(opts.owner !== undefined ? { owner: opts.owner } : {}), ...(boot !== undefined ? { boot } : {}) };
   const body = JSON.stringify(holder);
 
+  const won = async (): Promise<WriterLock> => {
+    const after = parseHolder(await readFile(key, "utf8").catch(() => ""));
+    if (after === undefined || after.nonce !== holder.nonce) {
+      throw new StoreLockedError(path, "lost-race", after, `a stale lock was replaced by another process at the same moment${after !== undefined ? ` (pid ${after.pid} on ${after.host})` : ""}`);
+    }
+    const r: Registry = { holder, count: 1, live: new Set(), nextGeneration: 0 };
+    registry.set(key, r);
+    armExitHook();
+    return handle(key, path, real, r);
+  };
+  const replace = async (left: string): Promise<WriterLock> => {
+    const first = `${key}.turn`;
+    const taken = (): StoreLockedError => new StoreLockedError(path, "lost-race", undefined, `another session is taking over the lock a stopped one left; try again in ${CUT_LOCK_MS / 1000} seconds`);
+    const take = async (turn: string): Promise<boolean> => {
+      try {
+        await (await open(turn, "wx", 0o600)).close();
+        return true;
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+        return false;
+      }
+    };
+    const dead: Array<{ path: string; id: string }> = [];
+    const look = (path: string) => stat(path).then((s) => ({ path, id: `${s.ino}-${s.mtimeMs}`, age: Math.abs(Date.now() - s.mtimeMs) }), () => undefined);
+    let turn = first;
+    while (!(await take(turn))) {
+      const old = await look(turn);
+      if (old === undefined || old.age < CUT_LOCK_MS) throw taken();
+      dead.push(old);
+      turn = `${first}.${old.id}`;
+    }
+    let ours = false;
+    try {
+      for (const l of dead) if ((await look(l.path))?.id !== l.id) throw taken();
+      ours = true;
+      if ((await readFile(key, "utf8").catch(() => undefined)) !== left) throw new StoreLockedError(path, "lost-race", undefined, "another session took over the lock a stopped one left");
+      await writeFileAtomic(key, body);
+      return await won();
+    } finally {
+      for (const path of ours ? [...dead.map((l) => l.path), turn] : [turn]) await unlink(path).catch(() => undefined);
+    }
+  };
   let fh: Awaited<ReturnType<typeof open>> | undefined;
   try {
     fh = await open(key, "wx", 0o600);
@@ -167,32 +209,42 @@ export async function acquireWriterLock(dir: string, opts: WriterLockOptions = {
       throw new StoreLockedError(path, "unreadable", undefined, `the lock file exists but cannot be read (${re instanceof Error ? re.message : String(re)}); if no session runs on this directory, remove it by hand`);
     }
     const other = parseHolder(text);
-    if (other === undefined) throw new StoreLockedError(path, "unreadable", undefined, "the lock file exists but is not a lock this build wrote; if no session runs on this directory, remove it by hand");
+    if (other === undefined) {
+      if (!cutOff(text)) throw new StoreLockedError(path, "unreadable", undefined, "the lock file exists but is not a lock this build wrote; if no session runs on this directory, remove it by hand");
+      const age = Math.abs(Date.now() - (await stat(key).catch(() => ({ mtimeMs: Date.now() }))).mtimeMs);
+      if (age < CUT_LOCK_MS) throw new StoreLockedError(path, "unreadable", undefined, `the lock file exists but is empty or cut off: another session is starting, or its start was cut off; try again in ${CUT_LOCK_MS / 1000} seconds`);
+      return replace(text);
+    }
     const renamed = other.host !== host && other.boot !== undefined && boot !== undefined && sameLivenessDomain(other.boot, boot);
     if (other.host !== host && !renamed) throw new StoreLockedError(path, "foreign-host", other, `held by pid ${other.pid} on host ${other.host} since ${other.startedAt}; liveness cannot be checked from ${host} — if that process is gone, remove the file by hand`);
     if (isAlive(other.pid)) {
       const self = other.pid === pid ? ` — this process's own pid, but not a lock this process holds: a previous run that reused the pid, or another pid namespace sharing this host name; if no session runs on this directory, remove the file by hand` : "";
       throw new StoreLockedError(path, "held", other, `held by pid ${other.pid} on this host${renamed ? ` (then named ${other.host})` : ""} since ${other.startedAt}${other.owner !== undefined ? ` for ${other.owner}` : ""}; ${describe(other, real)}${self}`);
     }
-    await writeFileAtomic(key, body);
-    const after = parseHolder(await readFile(key, "utf8").catch(() => ""));
-    if (after === undefined || after.nonce !== holder.nonce) {
-      throw new StoreLockedError(path, "lost-race", after, `a stale lock was replaced by another process at the same moment${after !== undefined ? ` (pid ${after.pid} on ${after.host})` : ""}`);
-    }
-    const r: Registry = { holder, count: 1, live: new Set(), nextGeneration: 0 };
-    registry.set(key, r);
-    armExitHook();
-    return handle(key, path, real, r);
+    return replace(text);
   }
   try {
     await fh.writeFile(body);
-  } finally {
     await fh.close();
+  } catch (e) {
+    await fh.close().catch(() => undefined);
+    if (cutOff(await readFile(key, "utf8").catch(() => body))) await unlink(key).catch(() => undefined);
+    throw e;
   }
-  const r: Registry = { holder, count: 1, live: new Set(), nextGeneration: 0 };
-  registry.set(key, r);
-  armExitHook();
-  return handle(key, path, real, r);
+  return won();
+}
+
+const CUT_LOCK_MS = 60_000;
+
+function cutOff(text: string): boolean {
+  if (/^[\0\s]*$/.test(text)) return true;
+  if (!text.startsWith('{"pid":')) return false;
+  try {
+    JSON.parse(text);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 function handle(key: string, path: string, dir: string, r: Registry): WriterLock {

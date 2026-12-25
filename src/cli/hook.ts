@@ -2,7 +2,7 @@ import { parseArgs } from "node:util";
 import type { HostHookClientOptions, HostHookTarget } from "../host/client.js";
 
 export function parseHookArgs(argv: readonly string[]): Omit<HostHookClientOptions, "input" | "output"> | undefined {
-  let values: { port?: string; socket?: string; "off-file"?: string; "timeout-ms"?: string; path?: string; "project-dir"?: string };
+  let values: { port?: string; socket?: string; "off-file"?: string; "timeout-ms"?: string; path?: string; "project-dir"?: string; "say-when-down"?: boolean };
   try {
     ({ values } = parseArgs({
       args: [...argv],
@@ -13,6 +13,7 @@ export function parseHookArgs(argv: readonly string[]): Omit<HostHookClientOptio
         "timeout-ms": { type: "string" },
         path: { type: "string" },
         "project-dir": { type: "string" },
+        "say-when-down": { type: "boolean" },
       },
       strict: true,
       allowPositionals: false,
@@ -26,9 +27,11 @@ export function parseHookArgs(argv: readonly string[]): Omit<HostHookClientOptio
   return {
     target,
     projectDir: values["project-dir"],
+    places: () => import("./places.js"),
     ...(values["off-file"] !== undefined ? { offFile: values["off-file"] } : {}),
     ...(values["timeout-ms"] !== undefined ? { timeoutMs: Number(values["timeout-ms"]) } : {}),
     ...(values.path !== undefined ? { path: values.path } : {}),
+    ...(values["say-when-down"] === true ? { whenDown: async () => (await import("../host/down_notice.js")).downNotice(values.socket) } : {}),
   };
 }
 

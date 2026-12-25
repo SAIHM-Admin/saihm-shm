@@ -3,12 +3,16 @@ import { SessionClosedError } from "../retrieval/session_closed.js";
 import type { WarmBuildStats } from "../store/warm_index.js";
 
 export interface ResidentConfig {
-  readonly open: () => Promise<MemorySession>;
+  readonly open: (stop: AbortSignal) => Promise<MemorySession>;
   readonly freshness?: () => string | number;
   readonly build?: string;
   readonly retire?: (old: MemorySession) => Promise<void>;
+  readonly retryMs?: number;
   readonly clock?: () => number;
 }
+
+export const REBUILD_RETRY_MS = 60_000;
+const RETRY_REST = 9;
 
 export interface ResidentHealth {
   readonly ok: true;
@@ -24,10 +28,22 @@ export interface ResidentHealth {
   readonly warm?: WarmBuildStats;
 }
 
+function reasonsOf(e: unknown): string {
+  const said: string[] = [];
+  for (let at: unknown = e; at instanceof Error && said.length < 5; at = at.cause) {
+    const words = at.message;
+    if (words !== "" && !said.some((m) => m.includes(words))) said.push(words);
+  }
+  return said.length > 0 ? said.join(": ") : String(e);
+}
+
 export class ResidentSession {
   private live: MemorySession | undefined;
   private builtToken: string | number | undefined;
   private failedToken: string | number | undefined;
+  private retry: ReturnType<typeof setTimeout> | undefined;
+  private rebuildMs: number | undefined;
+  private readonly stopOpening = new AbortController();
   private inflight: Promise<void> | undefined;
   private rebuilds = 0;
   private lastBuiltAt: number | undefined;
@@ -60,7 +76,7 @@ export class ResidentSession {
     return this.live;
   }
 
-  async ensureFresh(): Promise<MemorySession> {
+  async ensureFresh(waitMs?: number): Promise<MemorySession> {
     const live = this.current();
     const f = this.cfg.freshness;
     if (f === undefined || this.closing !== undefined) return live;
@@ -74,13 +90,22 @@ export class ResidentSession {
     this.freshnessError = undefined;
     if (token === this.builtToken || token === this.failedToken) return live;
     if (this.inflight !== undefined) return live;
-    await this.rebuild();
+    if (this.lastError !== undefined) {
+      void this.rebuild();
+      return live;
+    }
+    const building = this.rebuild();
+    if (waitMs === undefined) await building;
+    else if (this.rebuildMs === undefined || this.rebuildMs <= waitMs) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([building, new Promise<void>((resolve) => (timer = setTimeout(resolve, waitMs)))]).finally(() => clearTimeout(timer));
+    }
     return this.current();
   }
 
-  async use<T>(fn: (session: MemorySession) => Promise<T>): Promise<T> {
+  async use<T>(fn: (session: MemorySession) => Promise<T>, opts: { readonly rebuildWaitMs?: number } = {}): Promise<T> {
     if (this.closing !== undefined) throw new SessionClosedError("ResidentSession.use");
-    await this.ensureFresh();
+    await this.ensureFresh(opts.rebuildWaitMs);
     if (this.closing !== undefined) throw new SessionClosedError("ResidentSession.use");
     const session = this.current();
     this.leases.set(session, (this.leases.get(session) ?? 0) + 1);
@@ -131,6 +156,7 @@ export class ResidentSession {
 
   close(): Promise<void> {
     if (this.closing !== undefined) return this.closing;
+    clearTimeout(this.retry);
     this.closing = (async () => {
       if (this.inflight !== undefined) await this.inflight;
       for (const [session, release] of [...this.draining]) {
@@ -143,6 +169,7 @@ export class ResidentSession {
       this.closed = true;
       if (s !== undefined) await s.close();
     })();
+    this.stopOpening.abort();
     return this.closing;
   }
 
@@ -158,15 +185,19 @@ export class ResidentSession {
         token = undefined;
         this.freshnessError = `freshness: ${(e as Error).message}`;
       }
+      const cpu = process.cpuUsage();
+      const t0 = performance.now();
       try {
-        const next = await this.cfg.open();
+        const next = await this.cfg.open(this.stopOpening.signal);
         const old = this.live;
         this.live = next;
         this.builtToken = token;
         this.failedToken = undefined;
         this.lastBuiltAt = this.clock();
         this.lastError = undefined;
+        clearTimeout(this.retry);
         if (old !== undefined) {
+          this.rebuildMs = performance.now() - t0;
           this.rebuilds += 1;
           if (this.leases.has(old)) {
             const retirement = new Promise<void>((release) => this.draining.set(old, release)).then(() => this.retire(old));
@@ -177,13 +208,26 @@ export class ResidentSession {
           }
         }
       } catch (e) {
-        this.lastError = (e as Error).message;
+        this.lastError = reasonsOf(e);
         this.failedToken = token;
+        const { user, system } = process.cpuUsage(cpu);
+        this.tryAgainLater((user + system) / 1_000);
       } finally {
         this.inflight = undefined;
       }
     })();
     return this.inflight;
+  }
+
+  private tryAgainLater(cpuMs: number): void {
+    const every = this.cfg.retryMs ?? REBUILD_RETRY_MS;
+    clearTimeout(this.retry);
+    if (this.cfg.freshness === undefined || this.live === undefined || this.closing !== undefined || !(every > 0)) return;
+    const ms = Math.max(every, RETRY_REST * cpuMs);
+    this.retry = setTimeout(() => {
+      if (this.closing === undefined) void this.rebuild();
+    }, Math.min(ms, 2 ** 31 - 1));
+    this.retry.unref?.();
   }
 
   private async retire(old: MemorySession): Promise<void> {

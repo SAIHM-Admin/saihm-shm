@@ -14,6 +14,7 @@ export const USAGE = [
   "  hook     the hook client a coding host runs (reads the hook input on stdin)",
   "  recall   recall by meaning, from the local service",
   "  mcp      an MCP stdio server with one tool: recall by meaning",
+  "  version  print SHM's version (also: shm --version)",
   "",
   "run `shm <command> --help` for a command's options",
 ].join("\n");
@@ -50,6 +51,47 @@ export function watchProcessOutput(): Promise<OutputLoss> {
   return processOutput;
 }
 
+export const ASK_AGAIN_MAX = 5;
+export const PASTED_WITHIN_MS = 50;
+
+export async function askYesNo(question: string, input: NodeJS.ReadableStream, output: NodeJS.WritableStream): Promise<boolean> {
+  const rl = createInterface({ input, output });
+  const early: string[] = [];
+  rl.on("line", (line) => void early.push(line));
+  let ended = false;
+  const end = new Promise<undefined>((resolve) => {
+    rl.once("close", () => {
+      ended = true;
+      setImmediate(resolve, undefined);
+    });
+  });
+  let pasted = false;
+  const next = async (): Promise<string | undefined> => {
+    pasted = early.length > 0;
+    if (pasted) return early.shift();
+    if (ended) return undefined;
+    const t0 = performance.now();
+    const line = await Promise.race([rl.question(question), end]);
+    pasted = performance.now() - t0 < PASTED_WITHIN_MS;
+    return line;
+  };
+  try {
+    for (let asked = 0; asked <= ASK_AGAIN_MAX; asked += 1) {
+      if (asked > 0) output.write("Please answer y or n.\n");
+      const answer = (await next())?.trim();
+      if (answer === undefined || /^no?$/i.test(answer) || (answer === "" && !pasted)) return false;
+      if (/^y(es)?$/i.test(answer)) return true;
+    }
+    return false;
+  } catch (e) {
+    if ((e as { readonly code?: unknown }).code !== "ABORT_ERR") throw e;
+    output.write("\n");
+    return false;
+  } finally {
+    rl.close();
+  }
+}
+
 export function processIo(): CliIo {
   const io: CliIo = {
     out: (line) => void process.stdout.write(`${line}\n`),
@@ -57,17 +99,7 @@ export function processIo(): CliIo {
     outputGone: watchProcessOutput(),
   };
   if (process.stdin.isTTY === true && process.stdout.isTTY === true) {
-    return {
-      ...io,
-      confirm: async (question) => {
-        const rl = createInterface({ input: process.stdin, output: process.stdout });
-        try {
-          return /^y(es)?$/i.test((await rl.question(question)).trim());
-        } finally {
-          rl.close();
-        }
-      },
-    };
+    return { ...io, confirm: (question) => askYesNo(question, process.stdin, process.stdout) };
   }
   return io;
 }
@@ -100,6 +132,12 @@ export async function main(argv: readonly string[], io: CliIo = processIo()): Pr
       }
       const code: unknown = await (await import("./mcp.js")).runMcp();
       return typeof code === "number" ? code : undefined;
+    }
+    case "version":
+    case "--version": {
+      const { packageRoot, packageVersion } = await import("./home.js");
+      io.out(`shm ${packageVersion(packageRoot())}`);
+      return 0;
     }
     case "help":
     case "--help":

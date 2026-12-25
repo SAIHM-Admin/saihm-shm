@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync } from "node:fs";
-import { lstat, readdir, readFile } from "node:fs/promises";
-import { extname, join } from "node:path";
+import { lstat, readdir, readFile, stat } from "node:fs/promises";
+import { basename, extname, join } from "node:path";
 import type { IndexEntry, RecalledBody, SaihmReadPort } from "../saihm_client/types.js";
 import type { LifecycleStamp, StampLookup, StampSource } from "../retrieval/thread_lifecycle.js";
 import { describeDocument } from "./frontmatter.js";
@@ -37,7 +37,12 @@ export interface MarkdownDirStats {
   readonly dated: number;
 }
 
-interface Doc {
+interface ReadText extends Omit<SelectedFileMeta, "name"> {
+  readonly body: string;
+  readonly epoch: number;
+}
+
+interface Doc extends ReadText {
   readonly cellId: string;
   readonly file: string;
   readonly label: string;
@@ -108,6 +113,8 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
   private readonly labelChars: number;
   private readonly recallCap: number;
   private docs: readonly Doc[] = [];
+  private docOf: ReadonlyMap<string, Doc> = new Map();
+  private seenSince = new Map<string, ReadText | undefined>();
   private stampMap = new Map<string, LifecycleStamp>();
   private typeMap = new Map<string, string>();
   private skippedTooLarge = 0;
@@ -129,7 +136,33 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
   readonly stampOf: StampLookup = (cellId: string): LifecycleStamp => this.stampMap.get(cellId) ?? {};
   readonly typeOf = (cellId: string): string | undefined => this.typeMap.get(cellId);
 
-  readonly fileOf = (cellId: string): string | undefined => this.docs.find((d) => d.cellId === cellId)?.file;
+  readonly fileOf = (cellId: string): string | undefined => this.docOf.get(cellId)?.file;
+
+  readonly bodyNow = async (cellId: string): Promise<RecalledBody | undefined> => {
+    const doc = this.docOf.get(cellId);
+    const held = this.seenSince.has(cellId) ? this.seenSince.get(cellId) : doc;
+    const file = doc?.file ?? `${cellId}${this.selection.extensions[0] ?? ".md"}`;
+    if (file !== basename(file) || this.selection.exclude.has(file)) return undefined;
+    const answer = (t: ReadText | undefined): RecalledBody | undefined => t && { cellId, plaintext: t.body, epoch: t.epoch, tier: DEFAULTS.tier };
+    const { seenSince } = this;
+    const seen = (t: ReadText | undefined): RecalledBody | undefined => {
+      if (doc !== undefined) seenSince.set(cellId, t);
+      return answer(t);
+    };
+    try {
+      const path = join(this.dir, file);
+      const st = await lstat(path, { bigint: true });
+      if (!st.isFile() || !selectsSize(this.selection, Number(st.size))) return seen(undefined);
+      if (held !== undefined && held.size === st.size && held.mtimeNs === st.mtimeNs && held.ctimeNs === st.ctimeNs && held.ino === st.ino) return answer(held);
+      const body = await readFile(path, "utf8");
+      const epoch = describeDocument(body, this.labelChars).epoch ?? hourlyEpoch(Number(st.mtimeMs));
+      return seen({ body, epoch, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino });
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code;
+      const gone = (code === "ENOENT" || code === "ENOTDIR") && (await stat(this.dir).then((d) => d.isDirectory(), () => false));
+      return gone ? seen(undefined) : answer(held);
+    }
+  };
 
   stamps(): ReadonlyMap<string, LifecycleStamp> {
     return this.stampMap;
@@ -169,7 +202,7 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
       const path = join(this.dir, name);
       let st;
       try {
-        st = await lstat(path);
+        st = await lstat(path, { bigint: true });
       } catch (e) {
         if ((e as NodeJS.ErrnoException).code === "ENOENT") {
           vanished++;
@@ -181,7 +214,7 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
         vanished++;
         continue;
       }
-      if (!selectsSize(this.selection, st.size)) {
+      if (!selectsSize(this.selection, Number(st.size))) {
         skipped++;
         continue;
       }
@@ -213,8 +246,12 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
         label,
         body: text,
         searchLower: `${label}\n${body}`.toLowerCase(),
-        epoch: authored ?? hourlyEpoch(st.mtimeMs),
+        epoch: authored ?? hourlyEpoch(Number(st.mtimeMs)),
         byteSize: Buffer.byteLength(text, "utf8"),
+        size: st.size,
+        mtimeNs: st.mtimeNs,
+        ctimeNs: st.ctimeNs,
+        ino: st.ino,
       });
       stamps.set(cellId, stamp);
       if (docType !== undefined) types.set(cellId, docType);
@@ -223,6 +260,8 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
     if (scan > this.docsScan) {
       this.docsScan = scan;
       this.docs = docs;
+      this.docOf = new Map(docs.map((d) => [d.cellId, d]));
+      this.seenSince = new Map();
       this.stampMap = stamps;
       this.typeMap = types;
       this.skippedTooLarge = skipped;

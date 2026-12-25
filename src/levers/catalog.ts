@@ -364,6 +364,18 @@ const LEVERS = [
     note: "Without a reranker it has no effect; a value chosen on label scores does not carry over to body reranking.",
   },
   {
+    name: "cueTimeMs",
+    where: "proactiveInjector",
+    type: "number",
+    default: null,
+    allowed: { kind: "number", min: 0 },
+    requires: ["reranker"],
+    hotSwappable: false,
+    since: "0.41.0",
+    tradeOff: "Sets how long the parts of a text of several lines or many words may be asked one after another; a longer time asks more of them, and a shorter one answers sooner.",
+    note: "In milliseconds, for a cue deriver that returns several cues; until each group has been asked once, three quarters more count, and the text as a whole comes last, if there is time left.",
+  },
+  {
     name: "budget.maxItems",
     where: "proactiveInjector",
     type: "number",
