@@ -118,8 +118,19 @@ export function deriveLabel(text: string, maxChars = 120): string {
 
 function labelOfParsed({ keys: frontmatter, body }: ParsedDocument, maxChars: number): string {
   const desc = (frontmatter.get("description") ?? "").trim();
-  const label = desc !== "" ? desc : body.replace(/\s+/g, " ").trim();
+  const label = desc !== "" ? desc : beginningOf(body, maxChars).replace(/\s+/g, " ").trim();
   return truncateCodePoints(label, maxChars);
+}
+
+const COMMENT = /<!--[\s\S]*?-->/g, PICTURE = /!\[[^\]\n]*\]\([^()\n]*\)/g, LINK = /\[([^[\]\n]*)\]\([^()\n]*\)/g;
+const LOADS = /^\s*(?:import\s[^\n]*['"][^'"\n]+['"];?|import\s*\{[^}]*\}\s*from\s*['"][^'"\n]+['"];?)[ \t]*(?:\n|$)/;
+const TAG = /<\/?(?:a|b|br|center|details|div|em|h[1-6]|hr|i|img|kbd|p|picture|source|span|strong|sub|summary|sup|table|tbody|td|th|thead|tr)(?:\s[^<>]*)?\/?>/gi;
+const READ = 4_000;
+function beginningOf(body: string, maxChars: number): string {
+  let text = body.slice(0, Math.max(READ, 2 * maxChars)).replace(COMMENT, " ");
+  for (let m = LOADS.exec(text); m !== null; m = LOADS.exec(text)) text = text.slice(m[0].length);
+  const said = text.replace(PICTURE, " ").replace(LINK, "$1").replace(TAG, " ");
+  return /[\p{L}\p{N}]/u.test(said) ? said : body.slice(0, Math.max(READ, 2 * maxChars));
 }
 
 export interface DocumentDescription {
@@ -127,6 +138,7 @@ export interface DocumentDescription {
   readonly stamp: LifecycleStamp;
   readonly body: string;
   readonly epoch?: number;
+  readonly title?: string;
   readonly docType?: string;
 }
 
@@ -141,11 +153,12 @@ function docTypeOf(keys: ReadonlyMap<string, string>): string | undefined {
 export function describeDocument(text: string, maxChars = 120): DocumentDescription {
   const parsed = parseFrontmatter(text);
   const epoch = epochFromFrontmatter(parsed.keys);
-  const docType = docTypeOf(parsed.keys);
+  const docType = docTypeOf(parsed.keys), described = (parsed.keys.get("description") ?? "").trim() !== "";
   return {
     label: labelOfParsed(parsed, maxChars),
     stamp: stampOfParsed(parsed),
     body: parsed.body,
+    ...(described ? {} : { title: (parsed.keys.get("title") ?? "").trim() }),
     ...(epoch !== undefined ? { epoch } : {}),
     ...(docType !== undefined ? { docType } : {}),
   };

@@ -45,6 +45,8 @@ function posIntOr(v: number | undefined, fallback: number): number {
 }
 
 export class PseudoRelevanceExpander implements RankRetriever {
+  readonly things?: NonNullable<RankRetriever["things"]>;
+  readonly inside?: NonNullable<RankRetriever["inside"]>;
   private readonly prfN: number;
   private readonly prfM: number;
 
@@ -55,6 +57,8 @@ export class PseudoRelevanceExpander implements RankRetriever {
   ) {
     this.prfN = posIntOr(cfg.prfN, DEFAULT_QUERY_EXPANSION.prfN);
     this.prfM = posIntOr(cfg.prfM, DEFAULT_QUERY_EXPANSION.prfM);
+    if (base.things !== undefined) this.things = (words, opts) => base.things!(words, opts);
+    if (base.inside !== undefined) this.inside = (question, opts) => base.inside!(question, opts);
   }
 
   async select(query: string, opts?: SelectOpts): Promise<string[]> {

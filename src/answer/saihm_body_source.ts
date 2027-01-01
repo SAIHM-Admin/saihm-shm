@@ -1,4 +1,4 @@
-import type { IndexEntry, RecallFailing, RecalledBody, SaihmReadPort } from "../saihm_client/types.js";
+import { PartialAnswerError, nothingInAPart, type IndexEntry, type RecallFailing, type RecallOptions, type RecalledBody, type SaihmReadPort } from "../saihm_client/types.js";
 import { Answering } from "../saihm_client/answering.js";
 import { mapWithConcurrency } from "../util/concurrency.js";
 import type { VersionFloors } from "./supersede.js";
@@ -167,12 +167,28 @@ export class SaihmBodySource implements BodySource {
     try {
       const opts =
         this.cfg.recallTimeoutMs !== undefined ? { timeoutMs: this.cfg.recallTimeoutMs } : undefined;
-      const got = await this.answering.recall(() => (cellId !== undefined && this.port.recallOf !== undefined ? this.port.recallOf(cellId, query, opts) : this.port.recallByQuery(query, opts)));
+      const got = await this.answering.recall(() => this.ask(query, cellId, opts));
       this.indexHung = undefined;
       return got;
     } catch {
       this.recallFailures++;
       return [];
+    }
+  }
+
+  private async ask(query: string, cellId: string | undefined, opts: RecallOptions | undefined): Promise<RecalledBody[]> {
+    const { port } = this;
+    if (cellId !== undefined && port.recallOf !== undefined) return port.recallOf(cellId, query, opts);
+    if (port.recallByQueryWithMeta !== undefined) {
+      const { bodies, complete } = await port.recallByQueryWithMeta(query, opts);
+      if (complete === false && port.recallOf === undefined && !bodies.some((b) => cellId === undefined || b.cellId === cellId)) throw new PartialAnswerError("SAIHM did not find it in the memories it looked at, and did not look at all of them");
+      return bodies;
+    }
+    try {
+      return await port.recallByQuery(query, opts);
+    } catch (e) {
+      if (port.recallOf === undefined) throw e;
+      return nothingInAPart(e);
     }
   }
 

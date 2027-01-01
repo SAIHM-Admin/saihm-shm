@@ -243,7 +243,9 @@ export type {
   IndexEntry,
   RecalledBody,
   RecallOptions,
+  StoredText,
 } from "./saihm_client/types.js";
+export { storedText } from "./retrieval/inside.js";
 export { FederatedReadPort } from "./saihm_client/federated_port.js";
 export type {
   FederatedSource,
@@ -371,7 +373,7 @@ export type { BodyWindowSource, LeverStack, LeverStackDeps } from "./tuning/inde
 export { checkNumbers, renderDrift, fingerprintSources, sourceFilesUnder, compareBuild } from "./provenance/index.js";
 export type { NumberClaim, NumberVerdict, DriftReport, BuildMismatch } from "./provenance/index.js";
 
-export { ResidentSession, ServiceHandlers, ServiceError, serveHttp, renderInjectionText, RECALL_TEXT_MAX_K, RECALL_TEXT_MAX_CHARS, LatencyRecorder, evaluateServiceLevel, evaluateTierLevel, SERVICE_TIERS } from "./service/index.js";
+export { ResidentSession, ServiceHandlers, ServiceError, serveHttp, renderInjectionText, RECALL_TEXT_MAX_K, RECALL_TEXT_MAX_CHARS, RECALL_TEXT_ON_TOP, LatencyRecorder, evaluateServiceLevel, evaluateTierLevel, SERVICE_TIERS } from "./service/index.js";
 export type { ResidentConfig, ResidentHealth, ServiceOptions, ServiceHealth, RecallRequest, RecallResponse, RecallHit, PreactRequest, PreactResponse, ThreadsResponse, HttpServiceOptions, HttpService, ServiceLevel, LatencyStats, ServiceLevelVerdict, TierLevelVerdict } from "./service/index.js";
 
 export { HostHookAdapter, runHostHook, TranscriptCompactionCounter, TranscriptConversation, promptKey, parseHostEvent, forwardableEvent, sanitizeHostReply, serializeHostReply, hostReply, sessionsUnder, ALL_SESSIONS } from "./host/index.js";

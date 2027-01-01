@@ -77,6 +77,8 @@ export const DEFAULT_LINK_EXPANSION: LinkExpansionConfig = { seedDepth: 5, maxAd
 
 export class LinkExpansionRetriever implements RankRetriever {
   readonly name: string;
+  readonly things?: NonNullable<RankRetriever["things"]>;
+  readonly inside?: NonNullable<RankRetriever["inside"]>;
   private readonly seedDepth: number;
   private readonly maxAdded: number;
   private readonly maxPerSeed: number;
@@ -91,6 +93,8 @@ export class LinkExpansionRetriever implements RankRetriever {
     this.maxAdded = posInt(cfg.maxAdded, DEFAULT_LINK_EXPANSION.maxAdded);
     this.maxPerSeed = posInt(cfg.maxPerSeed, DEFAULT_LINK_EXPANSION.maxPerSeed);
     this.name = `link(${base.name ?? "base"})`;
+    if (base.things !== undefined) this.things = (words, opts) => base.things!(words, opts);
+    if (base.inside !== undefined) this.inside = (question, opts) => base.inside!(question, opts);
   }
 
   async select(query: string, opts?: SelectOpts): Promise<string[]> {

@@ -14,6 +14,8 @@ export interface SelectOpts {
   readonly pool?: number;
   readonly words?: ReadonlyMap<string, number>;
   readonly texts?: boolean;
+  readonly until?: number;
+  readonly unjudged?: (left: number) => void;
 }
 
 export function admitsSafely(scope: Scope | undefined, cellId: string): boolean {
@@ -34,6 +36,8 @@ export function withPool(opts: SelectOpts | undefined, maxK: number): SelectOpts
     ...(opts?.pool !== undefined ? { pool: opts.pool } : {}),
     ...(opts?.words !== undefined ? { words: opts.words } : {}),
     ...(opts?.texts !== undefined ? { texts: opts.texts } : {}),
+    ...(opts?.until !== undefined ? { until: opts.until } : {}),
+    ...(opts?.unjudged !== undefined ? { unjudged: opts.unjudged } : {}),
   };
 }
 

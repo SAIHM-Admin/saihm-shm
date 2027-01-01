@@ -1,5 +1,5 @@
 import { Answering } from "./answering.js";
-import type { IndexEntry, RecalledBody, RecallOptions, SaihmReadPort, RecallFailing } from "./types.js";
+import { nothingInAPart, type IndexEntry, type RecalledBody, type RecallOptions, type SaihmReadPort, type RecallFailing, type StoredText } from "./types.js";
 import type { LifecycleStamp, StampSource } from "../retrieval/thread_lifecycle.js";
 
 export interface FederatedSource {
@@ -36,6 +36,7 @@ export class FederatedReadPort implements SaihmReadPort {
   identityOf(tag: string): string | undefined {
     return this.sources.find((s) => s.tag === tag)?.port.agentIdHash;
   }
+  readonly texts?: () => Iterable<StoredText>;
   private recallSourceFailures = 0;
   private readonly answering = new Map<string, Answering>();
   recallFailing(cellId: string): RecallFailing | undefined {
@@ -61,6 +62,7 @@ export class FederatedReadPort implements SaihmReadPort {
       this.answering.set(s.tag, new Answering());
     }
     this.sources = [...sources];
+    if (this.sources.some((s) => s.port.texts !== undefined)) this.texts = () => this.textsOfAll();
     this.tenantId = opts.tenantId ?? `federated(${this.sources.map((s) => s.tag).join("+")})`;
     if (opts.agentIdHash !== undefined) {
       if (!/^[0-9a-f]{64}$/.test(opts.agentIdHash)) throw new Error("FederatedReadPort agentIdHash must be a 64-hex agentIdHash");
@@ -79,6 +81,10 @@ export class FederatedReadPort implements SaihmReadPort {
         this.identityNote = `sources carry ${carried.size} distinct identities (${[...carried.values()].map((t) => t.join("+")).join(" vs ")}); none forwarded — pass agentIdHash explicitly`;
       }
     }
+  }
+
+  private *textsOfAll(): Iterable<StoredText> {
+    for (const s of this.sources) for (const t of s.port.texts?.() ?? []) yield { ...t, cellId: this.prefix(s.tag, t.cellId) };
   }
 
   private prefix(tag: string, cellId: string): string {
@@ -117,7 +123,16 @@ export class FederatedReadPort implements SaihmReadPort {
 
   async recallByQuery(query: string, opts?: RecallOptions): Promise<RecalledBody[]> {
     const out: RecalledBody[] = [];
-    for (const s of this.sources) out.push(...(await this.recallFrom(s, (port) => port.recallByQuery(query, opts))));
+    for (const s of this.sources) out.push(...(await this.recallFrom(s, async (port) => {
+      try {
+        return await port.recallByQuery(query, opts);
+      } catch (e) {
+        if (port.recallOf === undefined) throw e;
+        const none = nothingInAPart(e);
+        this.recallSourceFailures++;
+        return none;
+      }
+    })));
     return out;
   }
 

@@ -13,8 +13,8 @@ const EVERYDAY = new Set(("the me and for with not this that from into your you 
   + "rather re read reads ready really reason regards right said same saw say saying says second see seeing seem seemed seems seen sees set sets seven several shall short shorter shouldn show showed shown shows side simply since "
   + "six small smaller somebody someone something sometimes sort started starts such sure take taken takes taking tell telling tells ten thank thanks theirs themselves therefore thing things think thinking thinks third though "
   + "thought three through time times today together told tomorrow tonight too took tried tries true try trying turn turned turns twice two until use used uses using usually ve versus very via want wanted wanting wants wasn way "
-  + "ways week weeks went weren wherever whether while within without woman won word words work worked working works worse worst wouldn write writes written wrong wrote year years yes yesterday yet yours yourself").split(" "));
-const SMALL = new Set(("de il der die das den dem des ein eine einen einem einer eines und oder aber denn weil dass daß ob wenn als wie so doch noch schon nur auch nicht kein keine keinen keinem keiner ist sind war waren sein bin bist wird werden wurde wurden worden hat haben habe hatte hatten hast kann können könnte konnte muss "
+  + "had some these were even ways week weeks went weren wherever whether while within without woman won word words work worked working works worse worst wouldn write writes written wrong wrote year years yes yesterday yet yours yourself").split(" "));
+export const SMALL: ReadonlySet<string> = new Set(("de il der die das den dem des ein eine einen einem einer eines und oder aber denn weil dass daß ob wenn als wie so doch noch schon nur auch nicht kein keine keinen keinem keiner ist sind war waren sein bin bist wird werden wurde wurden worden hat haben habe hatte hatten hast kann können könnte konnte muss "
   + "müssen musste soll sollen sollte will wollen wollte darf dürfen möchte ich du er sie es wir ihr mich mir dich ihm ihn ihnen uns euch mein meine meinen meinem meiner dein deine seine seinen seinem seiner ihre ihren ihrem ihrer unser unsere unseren wer wo wann warum wieso welche welcher welches "
   + "welchen im am auf aus bei beim von vom vor nach mit ohne zu zum zur für gegen über unter zwischen durch um bis seit während hier da dort dann jetzt heute immer nie mehr weniger sehr viel viele alle alles allen aller jede jeder jedes man selbst etwas nichts bitte danke ja nein mal wieder le la les un "
   + "une au aux et ou où mais donc ni que qui quoi dont ce cet cette ces ça cela il elle ils elles nous vous je tu te se lui leur leurs mon mes ton ta tes sa ses notre nos votre vos est sont était étaient être suis sommes êtes sera seront été avons avez ont avait avaient avoir peut peuvent pouvez doit "
@@ -26,58 +26,114 @@ const SMALL = new Set(("de il der die das den dem des ein eine einen einem einer
   + "quais onde não são eram sou estão estava foi foram tem têm tenho ter tinha há pode podem posso devem faz fazer eu ele eles elas nós você vocês lhe meu minha meus seu seus suas nosso nossa estes esse essa esses essas isso isto aquele muito muitos também já ainda agora ali tudo outro outra mesmo mesma "
   + "obrigado obrigada olá het een maar dat dit deze wat waar wanneer waarom hoe welke welk toen nu niet geen wel ook nog zijn bent wordt werd heeft hebben heb hadden kan kunnen kon moet moeten mogen zal zullen zou zouden wil willen ik jij hij zij ze wij jullie mij haar hun ons onze mijn jouw op aan bij "
   + "van voor na met zonder tot tegen onder tussen om uit naar daar meer minder veel heel zeer altijd nooit iets niets graag bedankt hallo").split(" "));
-export const wordsOf = (text: string): string[] => text.replace(/(?<=\p{Ll}|\d)(?=\p{Lu})/gu, " ").toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter((w) => w.length > 1 && !/^\d+$/.test(w));
+const HAPPENED_WORDS = "noted note notes wrote write written go went going get got do done did met meet see saw seen visited visit busy happening occurred planned diary journal logged recorded entry entries recap summary summarize summarise remind show finish finished achieve achieved manage managed summarizing told spend spent "
+  + "gemacht getan passiert geschehen gab gibt gabs stand steht liegt los notiert hab habn getroffen gesehen gearbeitet lief gelaufen geschafft erledigt unternommen geplant eingetragen aufgeschrieben festgehalten geschrieben besucht ging gegangen gewesen kam kamen gekommen wen woran beschäftigt tagebuch notizen einträge zusammenfassung zeig zeige erzähl sonst eigentlich genau insgesamt monat sagen zeigen kannst erzähl erzähle erzählen zusammenfassen fasse erlebt verbracht unternahm "
+  + "qu fait faits faite faire passé passée arrivé eu ai avais avait avions étais était étions noté notée notais écrit vu vus travaillé rencontré allé allés allée venu venus venue prévu prévue neuf occupé résumé résume résumez résumer montre montrer rappelle rappeler raconte racontez raconter dire mois moi peux peut pouvez exactement truc trucs gros vécu passait "
+  + "cosa cos cose successo accaduto capitato fatto fatta fatti fatte facciamo facevo facevamo ho ero era eravamo visto visti lavorato incontrato andato andata andati venuto venuti dov scritto segnato annotato previsto diario appunti riassunto mostrami dimmi ricordami mostrarmi dirmi ricordarmi puoi racconta raccontami raccontarmi riassumi riassumere mese passato combinato succedeva accadeva stavo stavamo rivisto "
+  + "qué que pasó pasado pasaba hicimos hice hizo hecho hacía haciendo hubo estuve estuvimos vi vimos trabajé trabajamos fui fuimos vino vinieron iba tuve tuvimos tenía anoté apunté apuntado anotado escribí escrito conocí resumen notas apuntes muéstrame dime recuérdame cuéntame mostrarme decirme recordarme puedes contarme resume resumir mes tal adónde algo andaba andábamos estado "
+  + "aconteceu aconteceram passou fizemos fiz fez feito feita fazia houve havia estive estivemos trabalhei trabalhamos fomos veio vieram gente tive tivemos tinha anotei escrevi encontrei diário resumo notas mostra conta lembra mostrar contar lembrar dizer resume mês coisas andava andei andámos "
+  + "gebeurde gebeurd gebeuren deden deed gedaan doen gezien gewerkt ontmoet gingen gegaan geweest kwam kwamen gekomen had stond stonden staat schreef geschreven opgeschreven genoteerd gepland vertel toon dagboek notities aantekeningen samenvatting precies allemaal eigenlijk dingen maand eens kun geef overzicht vertellen samenvatten beleefd meegemaakt";
+const apart = (text: string): string[] => text.replace(/(?<=\p{Ll}|\d)(?=\p{Lu})/gu, " ").toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u);
+const isWord = (w: string): boolean => w.length > 1 && !/^\d+$/.test(w);
+export const wordsOf = (text: string): string[] => apart(text).filter(isWord);
+export const saysLittle = (text: string): boolean => wordsOf(text).every((w) => EVERYDAY.has(w) || SMALL.has(w));
 const isTelling = (w: string): boolean => !GENERIC.has(w) && !EVERYDAY.has(w) && !SMALL.has(w);
+export const PART = new Set(("web api app site website landing backend frontend front back end server client worker db database postgres postgresql mysql mariadb mongo mongodb redis rabbitmq kafka nginx caddy traefik proxy gateway cache queue scheduler cron "
+  + "mail mailer auth admin portal ui mobile desktop dashboard storage registry cdn static production staging preview development test macos linux windows ios android ubuntu debian chrome firefox safari").split(" "));
 const BETWEEN = /[^\p{L}\p{M}\p{N}_-]+/u;
 const ROW = 40;
 const SEAM = /(?<=[\p{sc=Latin}\d])(?=[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Thai}])|(?<=[\p{sc=Han}\p{sc=Hiragana}\p{sc=Katakana}\p{sc=Hangul}\p{sc=Thai}])(?=[\p{sc=Latin}\d])/gu;
 const ONE: Readonly<Record<string, string>> = { ß: "ss", æ: "ae", œ: "oe", ø: "o", ł: "l", đ: "d", ð: "d", þ: "th", ı: "i" }, TWO: Readonly<Record<string, string>> = { ä: "ae", ö: "oe", ü: "ue", å: "aa", ø: "oe" };
 const ASCII = /^[\x00-\x7f]*$/;
-const plain = (w: string): string => w.replace(/[ßæœøłđðþı]/g, (c) => ONE[c]!).normalize("NFD").replace(/(?<=\p{sc=Latin})\p{M}+/gu, "").normalize("NFC");
+export const plain = (w: string): string => w.replace(/[ßæœøłđðþı]/g, (c) => ONE[c]!).normalize("NFD").replace(/(?<=\p{sc=Latin})\p{M}+/gu, "").normalize("NFC");
+const HAPPENED: ReadonlySet<string> = new Set(HAPPENED_WORDS.split(" ").flatMap((w) => [w, plain(w)]));
+const inLetters = (w: string): readonly [string, string] => (ASCII.test(w) ? [w, w] : [plain(w), plain(w.replace(/[äöüåø]/g, (c) => TWO[c]!))]);
 
 export interface Word {
   readonly w: string;
   readonly or?: string;
   readonly as?: string;
+  readonly one?: string;
   readonly tells: boolean;
   readonly on: boolean;
+  readonly big: boolean;
 }
+const LETTER = /^\p{L}$/u, CAPITAL = /^\p{Lu}/u;
 export function read(text: string): readonly Word[] {
-  const out: Word[] = [];
-  for (const name of text.normalize("NFC").replace(SEAM, " ").split(BETWEEN)) {
-    const words = wordsOf(name);
-    if (words.length <= ROW) for (const [i, as] of words.entries()) {
-      const tells = isTelling(as), on = i > 0;
-      if (ASCII.test(as)) out.push({ w: as, tells, on });
+  const out: Word[] = [], names = text.normalize("NFC").replace(SEAM, " ").split(BETWEEN);
+  const letter = (name: string | undefined, beside: string): string => (name !== undefined && LETTER.test(name) && CAPITAL.test(name) && CAPITAL.test(beside) ? name.toLowerCase() : "");
+  for (const [k, name] of names.entries()) {
+    const all = apart(name), words = all.filter(isWord);
+    if (words.length > ROW) continue;
+    const big = CAPITAL.test(name);
+    let on = false;
+    for (const [i, as] of all.entries()) {
+      if (!isWord(as)) continue;
+      const before = i > 0 ? all[i - 1]! : letter(names[k - 1], name), after = i < all.length - 1 ? all[i + 1]! : letter(names[k + 1], name);
+      const one = LETTER.test(before) ? `${before} ${as}` : LETTER.test(after) ? `${as} ${after}` : "", tells = isTelling(as);
+      if (ASCII.test(as)) out.push({ w: as, tells, on, big, ...(one !== "" ? { one } : {}) });
       else {
-        const w = plain(as), or = plain(as.replace(/[äöüåø]/g, (c) => TWO[c]!));
-        out.push({ w, tells, on, ...(or !== w ? { or } : {}), ...(as !== w ? { as } : {}) });
+        const [w, or] = inLetters(as);
+        out.push({ w, tells, on, big, ...(or !== w ? { or } : {}), ...(as !== w ? { as } : {}), ...(one !== "" ? { one } : {}) });
       }
+      on = true;
     }
   }
   return out;
 }
 
+function telling(words: readonly Word[]): readonly Word[] {
+  const out: Word[] = [];
+  let on = false;
+  for (const x of words) {
+    on &&= x.on;
+    if (!x.tells) continue;
+    out.push(x.on === on ? x : { ...x, on });
+    on = true;
+  }
+  return out;
+}
+
 const WHICH = /\b(?:who|whom|whose|where|when|how (?:long|many|much|often)|what time)\b/i;
-export const asks = (text: string): boolean => WHICH.test(text) || wordsOf(text).some((w) => !EVERYDAY.has(w) && !SMALL.has(w));
+const VERSION = /(?<![\p{L}\p{N}.,:/-])v?\d+(?:\.\d+){2,}(?![\p{L}\p{N}]|[.,:/-]\d)/iu;
+const LONG_NUMBER = /\d{3}/;
+const OF_IT = new RegExp(`(?<![\\p{L}\\p{N}])(?:what(?! (?:about|if)(?!\\p{L}))|who|whom|where|how (?:did|was|were|has|have)|anything|something|anybody|anyone|somebody|someone|show|list|remind|recap|summary|summari[sz]e|summarise|diary|journal|notes|log`
+  + "|was(?! (?:it|he|she|there|that|this|the|i|my|your|our|we|they|any)(?!\\p{L}))|wer|wen|wem|wo|wohin|woran|womit|wie (?:war|lief|ging|liefen|kwam|kwamen|heb|hebben|was|waren|is|zag|zagen)|etwas|irgendwas|jemand|zeig|zeige|zusammenfassung|tagebuch|notizen|erzähl|erzähle|fasse|quoi|que|qu|qui|où|comment|quelque chose|montre|montrez|raconte|racontez|raconter|résume|résumez|résumé|rappelle|rappeler|cosa|che|chi|dove|dov|com|come|qualcosa|qualcuno|mostrami|dimmi|racconta|raccontami|riassumi|riassunto|diario"
+  + "|cos|qué|quién|quien|quiénes|dónde|donde|adónde|cómo|algo|alguien|muéstrame|cuéntame|dime|resume|resumen|quem|onde|como|alguém|mostra|resumo|diário|wat|waar|waarheen|hoe (?:was|ging|liep)|iets|iemand|toon|vertel|overzicht|samenvatting|dagboek)(?![\\p{L}\\p{N}])", "iu");
+const isNamed = (text: string): boolean => [...text.matchAll(/(?<=[\p{L}\p{N},;:]\s{1,3})\p{Lu}\p{Ll}+(?!\p{L})/gu)].some(([name]) => { const w = name.toLowerCase(); return (EVERYDAY.has(w) || SMALL.has(w) || (HAPPENED.has(w) && !NOUNS.has(w))) && !POLITE.has(w); });
+const POLITE = new Set("sie ihnen ihr ihre ihren ihrem ihrer du dich dir dein deine deinen deinem deiner euch euer eure".split(" ")), NOUNS = new Set("tagebuch notizen einträge zusammenfassung monat".split(" "));
+const TALK = new RegExp("(?<![\\p{L}\\p{N}])(?:(?:can|could|should|shall|would|might|must|will) (?:i|we|he|she|they|it|one|this|that)|(?:have|has|had) to|needs?|needed|wants?|wanted|thinks?|means?|wrong|best|better|way|the one|say to|how (?:was|were|is) (?:that|this|those|these)|(?:the|an?|this|that|these|those|which|any|my|your|our|his|her|their) (?:answer|call|case|change|error|example|file|fix|idea|line|list|look|number|page|part|person|place|point|problem|question|reason|set|show|side|warning|word)s?"
+  + "|(?:kann|können|könnte|soll|sollen|sollte|muss|müssen|musste|darf|dürfen|möchte|will|wollen) (?:ich|du|er|sie|es|wir|ihr|man|das)|wie war das|peut-on|on peut|doit|doivent|pued[eo]|pueden|deben?|(?:hay|tengo|tiene|tienen|tem|tenho|têm) que|può|possono|deve|devono|pode|podem|posso|devem"
+  + "|(?:kan|kunnen|moet|moeten|mogen|zal|zullen|zou|zouden|wil|willen) (?:ik|je|jij|hij|zij|ze|we|wij|jullie|het|dat|dit)|hoe was dat)(?![\\p{L}\\p{N}])", "iu");
+export const asksOfIt = (text: string): boolean => OF_IT.test(text) && !VERSION.test(text) && !LONG_NUMBER.test(text) && !isNamed(text) && !TALK.test(text) && wordsOf(text).every((w) => EVERYDAY.has(w) || SMALL.has(w) || HAPPENED.has(w));
+const ONES_OWN = new RegExp("(?<![\\p{L}\\p{N}._/@-])(?:I(?=['’](?:m|ve|d|ll)(?!\\p{L})|\\s+\\p{L})|i(?=['’](?:m|ve|d|ll)(?!\\p{L})| (?:am|was|have|had|do|did|need|want|can|could|should|would|will|must|think|just|still|forgot|lost|put|keep|get|got|use)(?!\\p{L}))|(?<=(?<!\\p{L})(?:do|did|am|was|have|had|can|could|should|would|will|may|must|if|when|that|where|what|before|after|because|since) )i"
+  + "|my|myself|we|our|ours|ich|mich|mein(?:e[mnrs]?)?|wir|uns|unser(?:e[mnrs]?)?|unsre[mnrs]?|je|j(?=['’])|mon(?= \\p{L})|(?<=(?<!\\p{L})(?:dans|de|pour|sur|à|avec|chez|est|sans|par|et|sous|vers) )ma|(?<!(?<!\\p{L})(?:el|al|del|este|ese|un|cada|próximo|último|por|mismo|o|do|no|ao|um|neste) )mes(?= \\p{L})|nous|notre|nos"
+  + "|io|mi[oae]|miei|noi|nostr[oaie]|ho|abbiamo|avevo|avevamo|devo|dobbiamo|posso|possiamo|yo|mis?(?= \\p{L})|mí[oa]s?|nosotr[oa]s|nuestr[oa]s?|hemos|tengo|tenemos|debo|debemos|puedo|podemos|hice|hicimos|puse|dejé|compré|(?<!(?<!\\p{L})(?:a|ai|as|ont|avez|avons|avait) )eu|meus?|minhas?|nós|noss[oa]s?|tenho|temos|fiz|fizemos|deixei|guardei|comprei"
+  + "|ik|mijn|m['’]n|wij|ons|onze(?! (?:h|heures?|ans?|jours?|mois|euros?|personnes)(?!\\p{L})))(?![\\p{L}\\p{N}_/-])", "u");
+export const asksForOnesOwn = (text: string): boolean => ONES_OWN.test(text) || ONES_OWN.test(text.replace(/(?<=^|[.?!:]\s+|\n)(?!(?:Mia|I)(?!\p{L}))\p{Lu}(?=[\p{Ll}'’])/gu, (c) => c.toLowerCase()));
+export const asks = (text: string): boolean => WHICH.test(text) || VERSION.test(text) || LONG_NUMBER.test(text) || wordsOf(text).some((w) => !EVERYDAY.has(w) && !SMALL.has(w));
 
 function* runs(words: readonly Word[]): Generator<readonly [from: number, to: number]> {
   for (let i = 0; i < words.length; i++) {
     for (let to = i + 2; to <= Math.min(i + 3, words.length); to++) yield [i, to];
-    if (words[i]!.on) continue;
-    let end = i + 1;
-    while (words[end]?.on) end++;
-    if (end - i > 3 && end - i <= 8) yield [i, end];
+    for (const how of ["on", "big"] as const) {
+      if (how === "on" ? words[i]!.on : !words[i]!.big || words[i - 1]?.big === true) continue;
+      let end = i + 1;
+      while (words[end]?.[how] === true) end++;
+      if (end - i > 3 && end - i <= 8) yield [i, end];
+    }
   }
 }
 
 const NUMBER = /^(?=[a-z]{4,}$)(?:.*[^su]s|.*[^s])$/;
 const NUMBERED = /^(\p{L}{4,})\d{1,3}$/u;
+const DIGIT = /\d$/;
+const unnumbered = (w: string): string => (DIGIT.test(w) ? w.replace(NUMBERED, "$1") : w);
 const APART = " + ";
 export function namesIn(text: string): ReadonlySet<string> {
   const all = read(text), out = new Set<string>();
   const add = (all: readonly Word[]): void => {
-    const tell = all.filter((x) => x.tells);
+    const tell = telling(all);
     const join = (of: readonly Word[], from: number, to: number): void => {
       let name = of[from]!.w, between = " ";
       for (let i = from + 1; i < to; i++) if (!of[i]!.on) between = APART;
@@ -86,11 +142,15 @@ export function namesIn(text: string): ReadonlySet<string> {
     };
     for (const x of tell) {
       out.add(x.w);
+      if (x.one !== undefined) for (const one of inLetters(x.one)) out.add(one);
       const other = NUMBER.test(x.w) ? (x.w.endsWith("s") ? x.w.slice(0, -1) : `${x.w}s`) : "";
       if (other !== "") out.add(other);
     }
     for (const [from, to] of runs(tell)) join(tell, from, to);
-    if (tell.length < all.length) for (const [from, to] of runs(all)) if (all.slice(from + 1, to).every((x) => x.on) && (all.slice(from, to).some((x) => x.tells) || (!all[from]!.on && all[to]?.on !== true))) join(all, from, to);
+    if (tell.length < all.length) for (const [from, to] of runs(all)) {
+      const run = all.slice(from, to), one = run.every((x, i) => i === 0 || x.on);
+      if (run.some((x) => x.tells) ? one || run.every((x) => x.big) : one && !run[0]!.on && all[to]?.on !== true) join(all, from, to);
+    }
   };
   add(all);
   if (all.some((x) => x.or !== undefined)) add(all.map((x) => (x.or !== undefined ? { ...x, w: x.or } : x)));
@@ -101,8 +161,10 @@ export function namesIn(text: string): ReadonlySet<string> {
 export interface Held {
   readonly weight: number;
   readonly own: readonly string[];
+  readonly names: readonly string[];
+  readonly words: ReadonlySet<string>;
 }
-const NONE: Held = { weight: 0, own: [] };
+const NONE: Held = { weight: 0, own: [], names: [], words: new Set() };
 const PARTICLE = new Set("in on out up down off over back by to away through around along".split(" "));
 const LETTERS = 60;
 interface Name {
@@ -114,9 +176,11 @@ interface Name {
 export function holding(names: ReadonlyMap<string, number>): (text: string | readonly Word[]) => Held {
   const by = new Map<string, Name>();
   const begins = new Set<string>();
+  const numbered = new Set<string>();
   for (const [name, weight] of names) {
     if (!(weight > 0)) continue;
-    const apart = name.includes(APART), words = name.split(apart ? APART : " "), one = words.join(""), had = by.get(one);
+    const apart = name.includes(APART), words = name.split(apart ? APART : " "), one = words.join(""), had = by.get(one), bare = unnumbered(one);
+    if (bare !== one) numbered.add(bare);
     const value = weight * (words.length === 1 ? 1 : apart || PARTICLE.has(words.at(-1)!) ? 0 : words.filter(isTelling).length || 1);
     by.set(one, { words: had !== undefined && had.words.length > words.length ? had.words : words, value: Math.max(value, had?.value ?? 0), at: had?.at ?? by.size, key: NUMBER.test(one) && one.endsWith("s") ? one.slice(0, -1) : one });
     if (words.length === 1) for (let k = 2; k <= Math.min(one.length - 2, LETTERS); k++) begins.add(one.slice(0, k));
@@ -125,42 +189,51 @@ export function holding(names: ReadonlyMap<string, number>): (text: string | rea
   return (text) => {
     const all = typeof text === "string" ? read(text) : text;
     let found: Map<string, readonly [at: number, own: readonly string[], value: number]> | undefined, weight = 0, more = false;
+    const words = new Set<string>();
     const hold = (name: Name, own: readonly string[]): void => {
       const [at, had, value] = (found ??= new Map()).get(name.key) ?? [name.at, [], 0];
       weight += Math.max(0, name.value - value);
       found.set(name.key, [at, had.length > 0 ? had : own, Math.max(value, name.value)]);
     };
-    const meet = (one: string, or: string, of: readonly Word[], from: number, to: number): void => {
+    const meet = (one: string, or: string, of: readonly Word[], from: number, to: number, written?: readonly string[]): void => {
       const first = by.get(one), other = or !== one ? by.get(or) : undefined, name = (other?.value ?? 0) > (first?.value ?? 0) ? other : first ?? other;
       if (name === undefined) return;
+      for (let i = from; i < to; i++) words.add(of[i]!.w);
       const run = of.slice(from, to), own = run.map((x) => x.as ?? x.w), n = name.words.length;
-      hold(name, run.length > 1 && n === 1 ? own : run.every((x, i) => i === 0 || x.on) ? [own.join("")] : []);
+      hold(name, written ?? (run.length > 1 && n === 1 ? own : run.every((x, i) => i === 0 || x.on) ? [own.join("")] : []));
       for (let i = 0; i < n && n > 1; i++) for (let k = i + 1, some = ""; k <= n; k++) {
         const part = by.get((some += name.words[k - 1]!));
         if (part !== undefined && part !== name) hold(part, []);
       }
     };
     for (let i = 0; i < all.length; i++) {
-      const { w, or = w, tells } = all[i]!;
-      if (tells) meet(w, or, all, i, i + 1);
+      const { w, or = w, one, tells } = all[i]!;
+      const [a, b] = one === undefined ? [w, or] : inLetters(one.replace(" ", "")), whole = one !== undefined && (by.has(a) || by.has(b));
+      if (whole) meet(a, b, all, i, i + 1, [one]);
+      if (tells) {
+        meet(w, or, all, i, i + 1, whole ? [] : undefined);
+        const name = unnumbered(w);
+        if (name !== w && !numbered.has(name)) meet(name, name, all, i, i + 1);
+      }
       more ||= begins.has(w) || begins.has(or);
     }
     const join = (of: readonly Word[]): void => {
       for (let i = 0; i < of.length; i++) {
-        let one = of[i]!.w, or = of[i]!.or ?? one, tells = of[i]!.tells;
-        for (let to = i + 1; to < of.length && (begins.has(one) || begins.has(or)) && (to < i + 3 || (of[to]!.on && !of[i]!.on)); to++) {
+        let one = of[i]!.w, or = of[i]!.or ?? one, { tells, big } = of[i]!;
+        for (let to = i + 1; to < of.length && (begins.has(one) || begins.has(or)); to++) {
           const next = of[to]!;
           one += next.w;
           or += next.or ?? next.w;
           tells ||= next.tells;
-          if ((tells || (by.get(one)?.words.length ?? 0) > 1 || (by.get(or)?.words.length ?? 0) > 1) && (to < i + 3 || of[to + 1]?.on !== true)) meet(one, or, of, i, to + 1);
+          big &&= next.big;
+          if ((tells || big || (by.get(one)?.words.length ?? 0) > 1 || (by.get(or)?.words.length ?? 0) > 1) && (to < i + 3 || of[to + 1]?.on !== true)) meet(one, or, of, i, to + 1);
         }
       }
     };
     if (more) {
       join(all);
-      if (all.some((x) => !x.tells)) join(all.filter((x) => x.tells));
+      if (all.some((x) => !x.tells)) join(telling(all));
     }
-    return found === undefined ? NONE : { weight, own: [...new Set([...found.values()].sort(([a], [b]) => a - b).flatMap(([, own]) => own))] };
+    return found === undefined ? NONE : { weight, own: [...new Set([...found.values()].sort(([a], [b]) => a - b).flatMap(([, own]) => own))], names: [...found.keys()], words };
   };
 }

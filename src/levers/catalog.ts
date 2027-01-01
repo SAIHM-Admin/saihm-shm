@@ -52,6 +52,8 @@ export interface LeverCatalog {
 const INDEX_BUILD_NOTE = "Read when the index is built, so a change takes a session reopen.";
 const BUDGET_NOTE = "Set it inside budget next to maxItems; a budget passed to assemble replaces this whole budget.";
 const ITEM_CAP_MAX_NOTE = "A larger value is held to the maximum: past it a reply costs more time for no more shown.";
+const MORE_BYTES_NOTE =
+  "None by default where the channel's maxBytes is set, since a cap that is set holds for all of a reply and such entries come within it; both together are held to the largest maxBytes.";
 const BYTE_CAP_MAX_NOTE = "A larger value, and the number Infinity, is held to the maximum.";
 
 const LEVERS = [
@@ -438,6 +440,19 @@ const LEVERS = [
     note: BYTE_CAP_MAX_NOTE,
   },
   {
+    name: "turn.moreBytes",
+    where: "HostHookAdapter",
+    type: "number",
+    default: 1024,
+    allowed: { kind: "integer", min: 0, max: 1024 },
+    requires: [],
+    hotSwappable: false,
+    since: "0.42.0",
+    tradeOff:
+      "So many bytes more a prompt's hook reply may add where a long memory has several entries that it can mean, such as last Friday's and next Friday's; without them only the likeliest is shown.",
+    note: MORE_BYTES_NOTE,
+  },
+  {
     name: "turn.enabled",
     where: "HostHookAdapter",
     type: "boolean",
@@ -472,6 +487,19 @@ const LEVERS = [
     tradeOff:
       "Caps the bytes a tool call's hook reply may add to the context; a long memory is cut to its head, and a lower-ranked one waits when no useful head fits.",
     note: BYTE_CAP_MAX_NOTE,
+  },
+  {
+    name: "action.moreBytes",
+    where: "HostHookAdapter",
+    type: "number",
+    default: 1024,
+    allowed: { kind: "integer", min: 0, max: 1024 },
+    requires: [],
+    hotSwappable: false,
+    since: "0.42.0",
+    tradeOff:
+      "So many bytes more a tool call's hook reply may add where a long memory has several entries that it can mean, such as last Friday's and next Friday's; without them only the likeliest is shown.",
+    note: MORE_BYTES_NOTE,
   },
   {
     name: "action.enabled",

@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { closeSync, constants, fchmodSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants, fchmodSync, fsyncSync, lstatSync, openSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, symlinkSync, unlinkSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -25,10 +25,10 @@ import {
   sameConfig,
   samePromptSettings,
   unreadableConfigRemedy,
+  worksAlike,
   writeConfigFile,
   type PromptSettingsChange,
-  type ShmConfig,
-} from "./config.js";
+  type ShmConfig, readConfigFile } from "./config.js";
 import {
   FREE_PLAN_LINE,
   NODE_FLOOR,
@@ -69,8 +69,10 @@ import {
   type UnresolvedFolder,
 } from "./home.js";
 import { hasOwnSetup, repositoryOf, servesFolder } from "./places.js";
-import { homeBefore } from "../host/down_notice.js";
-import { VERSION_UNSAID, probeService, thisVersion } from "./status.js";
+import { homeBefore, publishedAs } from "../host/down_notice.js";
+import { wanted } from "../host/start_service.js";
+import { pathToFileURL } from "node:url";
+import { VERSION_UNSAID, probeService, thisVersion, unitNotes } from "./status.js";
 
 const shown = (s: string): string => printable(s);
 const shownJson = (v: string): string => printableQuoted(v);
@@ -88,9 +90,12 @@ export const SETUP_USAGE = [
   "  --guidance             before each tool call, bring standing guidance from the notes (off unless given once;",
   "                         recorded in config.json for every project of this SHM home)",
   "  --no-guidance          turn guidance off again (SHM's own PreToolUse hook entry is removed)",
+  "  --no-autostart         start SHM's service yourself: a session or a prompt that finds it stopped doesn't start it",
+  "                         (recorded in config.json for every project of this SHM home; --autostart turns it on again)",
   `  --prompt-max-items <n> the most memories added to each prompt, 1 to ${MAX_HOST_ITEMS} (default ${PROMPT_DEFAULTS.maxItems})`,
-  `  --prompt-max-bytes <n> the most bytes they add to each prompt, 1 to ${MAX_HOST_MAX_BYTES} (default ${PROMPT_DEFAULTS.maxBytes}), the reply's`,
-  `                         own header and fences included; a memory that does not fit whole shows a head of at least ${MIN_HOST_HEAD_BYTES} bytes, or nothing`,
+  `  --prompt-max-bytes <n> the most bytes they add to each prompt, 1 to ${MAX_HOST_MAX_BYTES} (default ${PROMPT_DEFAULTS.maxBytes}, and ${PROMPT_DEFAULTS.maxBytes + PROMPT_DEFAULTS.moreBytes}`,
+  "                         with headings and other entries of a long note), the reply's own header and fences",
+  `                         included; a memory that does not fit whole shows a head of at least ${MIN_HOST_HEAD_BYTES} bytes, or nothing`,
   `  --prompt-floor=<score> the reranker score a memory must reach to be added (default ${PROMPT_DEFAULTS.relevanceFloor}; a negative`,
   "                         score goes after an equals sign, as in --prompt-floor=-8)",
   "  --no-prompt-memories   add no memory to prompts (SHM's own UserPromptSubmit hook entry is removed)",
@@ -110,6 +115,7 @@ export interface SetupOptions {
   readonly sessionStart: boolean;
   readonly saihmVersion?: string;
   readonly guidance?: boolean;
+  readonly autostart?: boolean;
   readonly prompt?: PromptSettingsChange;
 }
 
@@ -127,7 +133,7 @@ function promptFlagValue(v: string, field: "maxItems" | "maxBytes" | "relevanceF
 
 export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
   let values: {
-    "project-dir"?: string; yes?: boolean; "dry-run"?: boolean; notes?: string; mcp?: boolean; "saihm-version"?: string; guidance?: boolean; "no-guidance"?: boolean;
+    "project-dir"?: string; yes?: boolean; "dry-run"?: boolean; notes?: string; mcp?: boolean; "saihm-version"?: string; guidance?: boolean; "no-guidance"?: boolean; autostart?: boolean; "no-autostart"?: boolean;
     "prompt-memories"?: boolean; "no-prompt-memories"?: boolean; "prompt-max-items"?: string; "prompt-max-bytes"?: string; "prompt-floor"?: string; help?: boolean;
   };
   try {
@@ -142,6 +148,8 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
         "saihm-version": { type: "string" },
         guidance: { type: "boolean" },
         "no-guidance": { type: "boolean" },
+        autostart: { type: "boolean" },
+        "no-autostart": { type: "boolean" },
         "prompt-memories": { type: "boolean" },
         "no-prompt-memories": { type: "boolean" },
         "prompt-max-items": { type: "string" },
@@ -158,8 +166,9 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
   if (values["project-dir"] === "") return { ok: false, message: "--project-dir needs a directory" };
   if (values.notes === "") return { ok: false, message: "--notes needs a directory" };
   const sv = values["saihm-version"];
-  if (sv !== undefined && !isClientVersion(sv)) return { ok: false, message: "--saihm-version needs a version such as 0.17.0" };
+  if (sv !== undefined && !isClientVersion(sv)) return { ok: false, message: "--saihm-version needs a version such as 0.18.0" };
   if (values.guidance === true && values["no-guidance"] === true) return { ok: false, message: "--guidance and --no-guidance cannot both be given" };
+  if (values.autostart === true && values["no-autostart"] === true) return { ok: false, message: "--autostart and --no-autostart cannot both be given" };
   if (values["prompt-memories"] === true && values["no-prompt-memories"] === true) return { ok: false, message: "--prompt-memories and --no-prompt-memories cannot both be given" };
   const prompt: { -readonly [K in keyof PromptSettingsChange]: PromptSettingsChange[K] } = {};
   if (values["prompt-memories"] === true) prompt.enabled = true;
@@ -188,6 +197,7 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
       sessionStart: true,
       ...(sv !== undefined ? { saihmVersion: sv } : {}),
       ...(values.guidance === true ? { guidance: true } : values["no-guidance"] === true ? { guidance: false } : {}),
+      ...(values.autostart === true ? { autostart: true } : values["no-autostart"] === true ? { autostart: false } : {}),
       ...(Object.keys(prompt).length > 0 ? { prompt } : {}),
     },
   };
@@ -202,6 +212,7 @@ export interface SetupBase {
   readonly claudeConfigDir?: string | undefined;
   readonly packageRoot: string;
   readonly packageVersion: string;
+  readonly published?: boolean;
   readonly uid?: number | undefined;
   readonly now: string;
 }
@@ -212,6 +223,7 @@ export interface SetupTargets {
   readonly homeParent: string;
   readonly backups: string;
   readonly app: string;
+  readonly current: string;
   readonly claudeDir: string;
   readonly settings: string;
   readonly hookClient: string;
@@ -223,7 +235,7 @@ export function setupTargets(base: SetupBase, options: SetupOptions): SetupTarge
   if (!isAbsolute(base.cwd)) throw new RangeError(`setupTargets: cwd must be an absolute path, got ${JSON.stringify(base.cwd)}`);
   const project = resolve(base.cwd, options.projectDir ?? ".");
   const home = homePaths(shmHome(base));
-  const app = join(home.home, "app", base.packageVersion);
+  const app = join(home.home, "app", base.packageVersion), current = join(home.home, "app", CURRENT);
   const claudeDir = join(project, ".claude");
   return {
     project,
@@ -231,12 +243,25 @@ export function setupTargets(base: SetupBase, options: SetupOptions): SetupTarge
     homeParent: dirname(home.home),
     backups: join(home.home, "backups"),
     app,
+    current,
     claudeDir,
     settings: join(claudeDir, "settings.local.json"),
-    hookClient: join(app, "dist", "host", "cli.js"),
-    bin: join(app, "dist", "cli", "shm.js"),
+    hookClient: join(current, "dist", "host", "cli.js"),
+    bin: join(current, "dist", "cli", "shm.js"),
     ...(options.notes !== undefined ? { notes: resolve(base.cwd, options.notes) } : {}),
   };
+}
+
+const CURRENT = "current";
+
+export type LinkFact = { readonly kind: "absent" } | { readonly kind: "link"; readonly to: string } | { readonly kind: "other" };
+
+function linkFact(path: string): LinkFact {
+  try {
+    return lstatSync(path).isSymbolicLink() ? { kind: "link", to: readlinkSync(path) } : { kind: "other" };
+  } catch {
+    return { kind: "absent" };
+  }
 }
 
 export interface FileManifest {
@@ -303,6 +328,7 @@ export interface SetupFacts {
   readonly settings: PathFact;
   readonly source: ManifestFact;
   readonly copy: ManifestFact;
+  readonly current: LinkFact;
   readonly notes?: PathFact;
   readonly defaultNotes?: { readonly path: string; readonly fact: PathFact };
   readonly strangersMemory?: string;
@@ -322,7 +348,12 @@ export interface SetupFacts {
   readonly sockets?: Readonly<Record<string, string>>;
   readonly otherSettings?: readonly { readonly project: string; readonly held: boolean | { readonly problem: string } }[];
   readonly otherPromptSettings?: readonly { readonly project: string; readonly held: boolean | { readonly problem: string } }[];
-  readonly otherProjects?: readonly { readonly project: string; readonly folder: "present" | "absent"; readonly held: boolean | { readonly problem: string } }[];
+  readonly otherProjects?: readonly {
+    readonly project: string;
+    readonly folder: "present" | "absent";
+    readonly held: boolean | { readonly problem: string };
+    readonly runs?: string;
+  }[];
   readonly lastEntries?: { readonly [E in "PreToolUse" | "UserPromptSubmit"]?: { readonly backup: string; readonly entry: DroppedEntry } };
 }
 
@@ -451,6 +482,7 @@ export function observeSetup(t: SetupTargets, base: SetupBase, options?: SetupOp
     settings,
     source: manifestOf(base.packageRoot),
     copy: manifestOf(t.app),
+    current: linkFact(t.current),
     ...(t.notes !== undefined ? { notes: pathFact(t.notes, { follow: true, real: true }) } : {}),
     ...(dn !== undefined ? { defaultNotes: { path: dn, fact: pathFact(dn, { follow: true }) } } : {}),
     ...(top !== undefined ? { repositoryTop: top } : {}),
@@ -477,7 +509,9 @@ export function observeSetup(t: SetupTargets, base: SetupBase, options?: SetupOp
             .filter((pr) => pr !== projectReal)
             .map((pr) => {
               const folder = pathFact(pr, { follow: true }).kind === "absent" ? ("absent" as const) : ("present" as const);
-              return { project: pr, folder, held: holdsShmEntry(pathFact(join(pr, ".claude", "settings.local.json"), { withText: true }), hookCommand(base.nodePath, t.hookClient, pr, t.home.socket), pr, t.home.socket, sameSocket) };
+              const its = pathFact(join(pr, ".claude", "settings.local.json"), { withText: true }), command = hookCommand(base.nodePath, t.hookClient, pr, t.home.socket);
+              const runs = copyNamed(its, command, pr, t.home.socket, sameSocket);
+              return { project: pr, folder, held: holdsShmEntry(its, command, pr, t.home.socket, sameSocket), ...(runs !== undefined ? { runs } : {}) };
             }),
         }
       : {}),
@@ -666,6 +700,7 @@ export type SetupStep =
   | { readonly kind: "key"; readonly path: string; readonly status: "create" | "unchanged" }
   | { readonly kind: "app"; readonly path: string; readonly status: "create" | "update" | "unchanged"; readonly source: string; readonly manifest: FileManifest }
   | { readonly kind: "config"; readonly path: string; readonly status: "create" | "update" | "unchanged"; readonly config: ShmConfig; readonly expected: string | null }
+  | { readonly kind: "current"; readonly path: string; readonly status: "create" | "update" | "unchanged"; readonly to: string; readonly was?: string }
   | { readonly kind: "verify"; readonly nodePath: string; readonly client: string; readonly project: string; readonly socket: string }
   | {
       readonly kind: "settings";
@@ -748,6 +783,17 @@ export function holdsShmEntry(fact: PathFact, command: string, project: string, 
   if (fact.text === undefined) return { problem: fact.tooLarge === true ? "is too large to be a settings file" : "is not UTF-8 text" };
   const probe = mergeHookEntries(fact.text, [], { project, socket, command, ...(sameSocket !== undefined ? { sameSocket } : {}) }, SHM_EVENTS);
   return probe.ok ? probe.dropped.length > 0 : { problem: probe.reason };
+}
+
+function versionNamed(command: string): string | undefined {
+  const name = /\/app\/([^/]+)\/dist\/host\/cli\.js$/.exec(parseShmHookCommand(command)?.client ?? "")?.[1];
+  return name === CURRENT ? undefined : name;
+}
+
+function copyNamed(fact: PathFact, command: string, project: string, socket: string, sameSocket: (socket: string) => boolean): string | undefined {
+  if (fact.kind !== "file" || fact.text === undefined) return undefined;
+  const probe = mergeHookEntries(fact.text, [], { project, socket, command, sameSocket });
+  return probe.ok ? probe.replaced.map(versionNamed).find((v) => v !== undefined) : undefined;
 }
 
 const SETTINGS_BACKUP_NAME = /^[0-9a-f]{12}-\d{8}T\d{6}(?:\d{3})?Z\.settings\.local\.json$/;
@@ -877,6 +923,8 @@ export function planSetup(env: SetupEnv): SetupPlan {
     const status = f.copy.kind === "absent" ? "create" : f.copy.kind === "manifest" && sameManifest(f.copy.manifest, sourceManifest) ? "unchanged" : "update";
     steps.push({ kind: "app", path: t.app, status, source: env.packageRoot, manifest: sourceManifest });
   }
+  const link = f.current, linkStatus = link.kind === "absent" ? "create" : link.kind === "link" && link.to === env.packageVersion ? "unchanged" : "update";
+  if (link.kind === "other") refusals.push(`${shown(t.current)} is not a link; SHM keeps a link there to the copy that the hooks run. Move it aside yourself`);
 
   const project = f.project;
   let projectReal: string | undefined;
@@ -938,6 +986,10 @@ export function planSetup(env: SetupEnv): SetupPlan {
   for (const g of gone) {
     const why = f.otherProjects?.find((o) => o.project === g)?.folder === "absent" ? "its folder is gone" : `${shown(join(g, ".claude", "settings.local.json"))} holds no SHM hook entry for this home`;
     notes.push(`projects: ${shown(g)} is taken off this SHM home (${why}); its sessions are no longer served`);
+  }
+  const behind = (f.otherProjects ?? []).filter((o) => o.runs !== undefined);
+  if (behind.length > 0) {
+    notes.push(`${behind.length === 1 ? "one more project" : `${behind.length} more projects`} of this SHM home still ${behind.length === 1 ? "runs" : "run"} the hooks of an older version: run setup there too, this once: ${behind.map((o) => `${shown(o.project)} (${shown(o.runs!)})`).join(", ")}`);
   }
   const others = projectReal !== undefined ? (existing?.projects ?? []).filter((p) => p !== projectReal && !gone.has(p)) : [];
   const registered = projectReal !== undefined && existing?.projects.includes(projectReal) === true;
@@ -1005,9 +1057,15 @@ export function planSetup(env: SetupEnv): SetupPlan {
   );
   if (existing !== undefined && guidance !== recordedGuidance) {
     notes.push(
-      `guidance: changed for every project of this SHM home; a running shm serve reads config.json only when it starts, so restart it${others.length > 0 ? `; the other projects (${others.map(shown).join(", ")}) get their hook entries changed when setup runs in each` : ""}`,
+      `guidance: changed for every project of this SHM home; ${WHEN_IT_STARTS}${others.length > 0 ? `; the other projects (${others.map(shown).join(", ")}) get their hook entries changed when setup runs in each` : ""}`,
     );
   }
+  const autostart = env.options.autostart ?? existing?.autostart !== false;
+  notes.push(
+    autostart && env.published === true
+      ? "service: starts by itself with a session or a prompt that finds it stopped, and ends after 12 hours without one (shm setup --no-autostart leaves both to you)"
+      : "service: start it yourself, with shm serve (shm setup --autostart lets a session or a prompt start it)",
+  );
   const recordedPrompt = existing?.prompt;
   const prompt = resolvePromptSettings(recordedPrompt, env.options.prompt);
   const promptNow = promptSettingsInEffect(prompt);
@@ -1020,7 +1078,7 @@ export function planSetup(env: SetupEnv): SetupPlan {
   if (room !== undefined) notes.push(`prompt memories: ${room}`);
   if (existing !== undefined && !samePromptSettings(prompt, recordedPrompt)) {
     notes.push(
-      `prompt memories: changed for every project of this SHM home; a running shm serve reads config.json only when it starts, so restart it${promptNow.enabled !== promptSettingsInEffect(recordedPrompt).enabled && others.length > 0 ? `; the other projects (${others.map(shown).join(", ")}) get their hook entries changed when setup runs in each` : ""}`,
+      `prompt memories: changed for every project of this SHM home; ${WHEN_IT_STARTS}${promptNow.enabled !== promptSettingsInEffect(recordedPrompt).enabled && others.length > 0 ? `; the other projects (${others.map(shown).join(", ")}) get their hook entries changed when setup runs in each` : ""}`,
     );
   }
   if (existing !== undefined && projectReal !== undefined && !promptNow.enabled) {
@@ -1039,10 +1097,10 @@ export function planSetup(env: SetupEnv): SetupPlan {
   }
   if (projectReal !== undefined && sock === undefined && isAbsolute(t.home.socket)) {
     const kept = existing !== undefined && gone.size > 0 ? { ...existing, projects: existing.projects.filter((p) => !gone.has(p)), ...(left ? { notes: null } : {}) } : existing;
-    const next = mergeConfig(kept, { version: env.packageVersion, socket: t.home.socket, project: projectReal, claudeConfigDir: claudeDir, saihmVersion, guidance, ...(prompt !== undefined ? { prompt } : {}), ...(notesThisRun !== undefined ? { notes: notesThisRun } : {}) });
+    const next = mergeConfig(kept, { version: env.packageVersion, socket: t.home.socket, project: projectReal, claudeConfigDir: claudeDir, saihmVersion, guidance, autostart, ...(prompt !== undefined ? { prompt } : {}), ...(notesThisRun !== undefined ? { notes: notesThisRun } : {}) });
     if (config.kind === "absent") steps.push({ kind: "config", path: t.home.config, status: "create", config: next, expected: null });
     else if (existing !== undefined && configText !== null) steps.push({ kind: "config", path: t.home.config, status: sameConfig(existing, next) ? "unchanged" : "update", config: next, expected: configText });
-    if (existing !== undefined && existing.notes !== null && next.notes !== existing.notes) notes.push("notes: the folder of this SHM home changes; a running shm serve goes on with the old one, for no project that isn't recorded with it, so restart it");
+    if (existing !== undefined && existing.notes !== null && next.notes !== existing.notes) notes.push(`notes: the folder of this SHM home changes; ${WHEN_IT_STARTS}`);
   }
   notes.push(
     `SAIHM client: the service runs ${`@saihm/mcp-server-pro@${saihmVersion}`}${recordedVersion !== undefined && recordedVersion !== saihmVersion ? ` from its next start on, ${recordedVersion} until then` : ""}; Claude Code's SAIHM entry should run the same version (SAIHM supports two clients on one identity at the same version; one before 0.16.0 re-fetches every memory after each start of the service's and writes an unencrypted copy of the recall cache); ` +
@@ -1087,7 +1145,8 @@ export function planSetup(env: SetupEnv): SetupPlan {
     if (!merged.ok) refusals.push(`${settingsShown} ${shown(merged.reason)}; refusing to guess; nothing was changed`);
     else {
       const status = settings.kind === "absent" ? "create" : merged.changed ? "update" : "unchanged";
-      if (status !== "unchanged") steps.push({ kind: "verify", nodePath: env.nodePath, client: t.hookClient, project: projectReal, socket: t.home.socket });
+      if (status !== "unchanged" || linkStatus !== "unchanged") steps.push({ kind: "verify", nodePath: env.nodePath, client: join(t.app, "dist", "host", "cli.js"), project: projectReal, socket: t.home.socket });
+      steps.push({ kind: "current", path: t.current, status: linkStatus, to: env.packageVersion, ...(link.kind === "link" && linkStatus === "update" ? { was: link.to } : {}) });
       const restored = entries.flatMap((e) => {
         const from = e.event !== "SessionStart" && merged.added.includes(e.event) ? f.lastEntries?.[e.event]?.backup : undefined;
         return from !== undefined ? [{ event: e.event, ...(e.matcher !== undefined ? { matcher: e.matcher } : {}), timeout: e.timeout, backup: from }] : [];
@@ -1124,7 +1183,7 @@ export function planSetup(env: SetupEnv): SetupPlan {
   }
 
   if (env.options.mcp) {
-    const pin = xdgDataHomeInEffect(env.xdgDataHome) ? `-e ${shellWord(`XDG_DATA_HOME=${env.xdgDataHome}`)} ` : "";
+    const pin = xdgDataHomeInEffect(env.xdgDataHome) ? `--env ${shellWord(`XDG_DATA_HOME=${env.xdgDataHome}`)} ` : "";
     steps.push({ kind: "mcp", command: `claude mcp add --scope local shm ${pin}-- ${[env.nodePath, t.bin, "mcp"].map(shellWord).join(" ")}` });
     if (sourceManifest !== undefined && !sourceManifest.files.some((x) => x.rel === "dist/cli/shm.js")) {
       notes.push(`the mcp command runs ${shown(t.bin)}, which this build of SHM does not contain; build the package first (npm run build)`);
@@ -1205,6 +1264,11 @@ export function renderStep(s: SetupStep, done: boolean): string {
       return `config ${shown(s.path)}: ${w(`would ${s.status}`, s.status === "create" ? "created" : "updated")}`;
     case "verify":
       return `hook client ${shown(s.client)}: ${w("would run once from the copy before the settings change", "ran once from the copy: silent, exit 0")}`;
+    case "current": {
+      if (s.status === "unchanged") return `link ${shown(s.path)}: unchanged`;
+      const older = s.was !== undefined && VERSION_DIR.test(s.was) && s.was.localeCompare(s.to, "en", { numeric: true }) > 0 ? ", which is newer" : "";
+      return `link ${shown(s.path)}: ${w("would lead", "leads")} to ${shown(s.to)}${s.was !== undefined ? ` (it ${w("leads", "led")} to ${shown(s.was)}${older})` : ""}: SHM's hooks run that copy`;
+    }
     case "settings": {
       if (s.status === "unchanged") return `hooks ${shown(s.path)}: unchanged`;
       const legacyRemoval = (): string =>
@@ -1309,15 +1373,10 @@ async function copyTree(sourceRoot: string, manifest: FileManifest, dest: string
 }
 
 const recallToolUpdate = (command: string): string =>
-  `recall tool: if you added it to Claude Code with another version of SHM, that version still runs; replace it: claude mcp remove --scope local shm, then the command that this prints: ${command}`;
+  `recall tool: if you added it to Claude Code with SHM 0.41.0 or older, that version still runs; replace it, this once: claude mcp remove --scope local shm, then the command that this prints: ${command}`;
 
-function olderCopies(appDir: string, version: string): boolean {
-  try {
-    return readdirSync(appDir).some((name) => name !== version && VERSION_DIR.test(name) && !/\.(?:staging|replaced)-/.test(name));
-  } catch {
-    return false;
-  }
-}
+const namedACopy = (plan: SetupPlan): boolean =>
+  plan.steps.some((s) => s.kind === "settings" && s.replaced.some((command) => versionNamed(command) !== undefined));
 
 const LEFTOVER_AGE_MS = 10 * 60_000;
 
@@ -1333,7 +1392,7 @@ function sweepLeftovers(appDir: string): number {
     if (!/\.(?:staging|replaced)-[0-9a-f]{12}$/.test(name)) continue;
     const p = join(appDir, name);
     const st = lstatSync(p);
-    if (!st.isDirectory() || Date.now() - st.mtimeMs < LEFTOVER_AGE_MS) continue;
+    if (!(st.isDirectory() || st.isSymbolicLink()) || Date.now() - st.mtimeMs < LEFTOVER_AGE_MS) continue;
     rmSync(p, { recursive: true, force: true });
     removed += 1;
   }
@@ -1346,24 +1405,39 @@ async function installCopy(s: Extract<SetupStep, { kind: "app" }>, uid: number |
   const staging = `${s.path}.staging-${suffix}`;
   try {
     await copyTree(s.source, s.manifest, staging, uid);
-    if (s.status === "update") {
-      const old = `${s.path}.replaced-${suffix}`;
-      renameSync(s.path, old);
-      try {
+    try {
+      if (s.status === "update") {
+        const old = `${s.path}.replaced-${suffix}`;
+        renameSync(s.path, old);
+        try {
+          renameSync(staging, s.path);
+        } catch (e) {
+          renameSync(old, s.path);
+          throw e;
+        }
+        rmSync(old, { recursive: true, force: true });
+      } else {
         renameSync(staging, s.path);
-      } catch (e) {
-        renameSync(old, s.path);
-        throw e;
       }
-      rmSync(old, { recursive: true, force: true });
-    } else {
-      renameSync(staging, s.path);
+    } catch (e) {
+      if (!["ENOTEMPTY", "EEXIST", "ENOENT"].includes((e as NodeJS.ErrnoException).code ?? "")) throw e;
     }
   } finally {
     rmSync(staging, { recursive: true, force: true });
   }
   const check = manifestOf(s.path);
-  if (check.kind !== "manifest" || !sameManifest(check.manifest, s.manifest)) throw new SetupApplyError(s.path, "the installed copy does not match the package; the settings were not changed");
+  if (check.kind !== "manifest" || !sameManifest(check.manifest, s.manifest)) throw new SetupApplyError(s.path, "the installed copy does not match the package; the settings were not changed; run setup again");
+}
+
+function leadTo(s: Extract<SetupStep, { kind: "current" }>): void {
+  const beside = `${s.path}.staging-${randomBytes(6).toString("hex")}`;
+  try {
+    symlinkSync(s.to, beside);
+    renameSync(beside, s.path);
+  } catch (e) {
+    rmSync(beside, { force: true });
+    throw new SetupApplyError(s.path, `could not be made a link to ${s.to} (${(e as NodeJS.ErrnoException).code ?? (e as Error).message}); the settings were not changed`);
+  }
 }
 
 function verifyHookClient(s: Extract<SetupStep, { kind: "verify" }>): void {
@@ -1400,7 +1474,7 @@ export async function applySetup(plan: SetupPlan, opts: { readonly uid?: number 
       }
       case "app": {
         const swept = sweepLeftovers(dirname(s.path));
-        if (swept > 0) lines.push(`copy ${shown(dirname(s.path))}: removed ${swept} leftover ${swept === 1 ? "directory" : "directories"} of an interrupted copy`);
+        if (swept > 0) lines.push(`copy ${shown(dirname(s.path))}: removed ${swept} ${swept === 1 ? "leftover" : "leftovers"} of an interrupted copy`);
         if (s.status !== "unchanged") await installCopy(s, opts.uid);
         break;
       }
@@ -1409,6 +1483,9 @@ export async function applySetup(plan: SetupPlan, opts: { readonly uid?: number 
         break;
       case "verify":
         verifyHookClient(s);
+        break;
+      case "current":
+        if (s.status !== "unchanged") leadTo(s);
         break;
       case "settings":
         if (s.status !== "unchanged") {
@@ -1460,6 +1537,7 @@ export function processSetupBase(): SetupBase {
     claudeConfigDir: process.env["CLAUDE_CONFIG_DIR"],
     packageRoot: root,
     packageVersion: packageVersion(root),
+    published: publishedAs(pathToFileURL(join(root, "package.json"))) !== undefined,
     uid: typeof process.getuid === "function" ? process.getuid() : undefined,
     now: new Date().toISOString(),
   };
@@ -1506,7 +1584,7 @@ export async function runSetup(argv: readonly string[], ioIn: SetupIo, base: Set
   }
   if (planIsNoop(plan)) {
     for (const s of plan.steps) if (s.kind !== "verify") io.out(renderStep(s, true));
-    await reportService(io, targets.home.socket, dirname(targets.app), base.packageVersion, base.homeDir);
+    await reportService(io, targets.home.socket, false, base);
     return 0;
   }
   if (!options.yes) {
@@ -1526,14 +1604,26 @@ export async function runSetup(argv: readonly string[], ioIn: SetupIo, base: Set
     io.err(`shm setup: stopped: ${e instanceof SetupApplyError ? `${shown(e.path)}: ${shown(e.reason)}` : shown((e as Error).message)}`);
     return 1;
   }
-  await reportService(io, targets.home.socket, dirname(targets.app), base.packageVersion, base.homeDir);
+  await reportService(io, targets.home.socket, namedACopy(plan), base, worksOtherwise(plan));
   return 0;
 }
 
-async function reportService(io: SetupIo, socket: string, appDir: string, version: string, homeDir: string): Promise<void> {
-  const p = await probeService(socket, 500);
+const WHEN_IT_STARTS = "SHM's service reads this when it starts: one that SHM started ends now, and your next session or prompt starts it with the change; restart one that you started";
+function worksOtherwise(plan: SetupPlan): boolean {
+  const step = plan.steps.find((s) => s.kind === "config"), was = step?.kind === "config" && step.status === "update" && step.expected !== null ? parseConfig(step.expected) : undefined;
+  return was?.ok === true && step?.kind === "config" && !worksAlike(was.config, step.config);
+}
+
+async function reportService(io: SetupIo, socket: string, recallToolToo: boolean, { packageVersion: version, homeDir, uid, published }: SetupBase, otherwise = false): Promise<void> {
+  const running = await probeService(socket);
+  const ended = running.answering && running.itself === true && (running.version !== version || otherwise) && ["ended", "none"].includes(await (await import("./stop.js")).endService(socket, true));
+  if (ended) io.out(running.version !== version ? `service: the one of version ${running.version ?? VERSION_UNSAID} has ended, so that ${version} can start` : "service: it has ended, so that it can start with the change");
+  const p = ended ? await probeService(socket, 500) : running, config = readConfigFile(join(dirname(socket), "config.json"), uid), autostart = published === true && config.state === "ok" && config.config.autostart !== false;
   const runs = p.answering && p.version !== version ? `; its version: ${p.version ?? VERSION_UNSAID}; to use ${version}, stop it, then run: ${shown(thisVersion(version, socket, homeDir, "serve"))}` : "";
-  if (olderCopies(appDir, version)) io.out(recallToolUpdate(shown(thisVersion(version, socket, homeDir, "setup --mcp"))));
-  io.out(p.answering ? `service: answering on ${shown(socket)}${runs}` : `service: not answering on ${shown(socket)}; until it does, your prompts go on without notes (${shown(homeBefore(socket, homeDir))}shm serve starts it)`);
+  if (autostart && !p.answering) wanted(dirname(socket));
+  for (const line of unitNotes(homeDir, version, autostart)) io.out(line);
+  if (recallToolToo) io.out(recallToolUpdate(shown(thisVersion(version, socket, homeDir, "setup --mcp"))));
+  io.out(p.answering ? `service: answering on ${shown(socket)}${runs}` : `service: not answering on ${shown(socket)}; until it does, your prompts go on without notes (${autostart ? "your next session or prompt starts it" : `${shown(homeBefore(socket, homeDir))}shm serve starts it`})`);
+  if (p.answering && p.itself === true && !autostart) io.out("service: SHM started this one; it goes on until shm stop, or until 12 hours without a prompt");
   if (!p.answering) io.out(`SHM needs a SAIHM identity (any plan, the free one included). ${START_FREE}`);
 }

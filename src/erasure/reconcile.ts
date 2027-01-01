@@ -1,4 +1,4 @@
-import type { IndexEntry, RecalledBody } from "../saihm_client/types.js";
+import type { IndexEntry, RecallAnswer, RecalledBody } from "../saihm_client/types.js";
 
 export interface ReconcileCandidate {
   readonly cellId: string;
@@ -19,7 +19,7 @@ export interface ReconcileDecision {
 }
 
 export type ProbeResult =
-  | { readonly ok: true; readonly bodies: readonly RecalledBody[]; readonly cap: number; readonly servedBy?: string }
+  | ({ readonly ok: true; readonly bodies: readonly RecalledBody[]; readonly cap: number } & Pick<RecallAnswer, "servedBy" | "complete" | "missing" | "reason">)
   | { readonly ok: false; readonly reason: string };
 
 export interface ReconcileSummary {
@@ -50,6 +50,7 @@ export function decideFromProbe(c: ReconcileCandidate, r: ProbeResult | undefine
   const want = c.substrateCellId.toLowerCase();
   if (r.bodies.some((b) => b.cellId.toLowerCase() === want)) return { ...base, verdict: "live" };
   if (r.servedBy !== undefined && r.servedBy !== "origin") return { ...base, verdict: "unverifiable", reason: "the probe was answered by a replica: its freshness bounds lag, not omission — absence there is not evidence" };
+  if (r.complete === false) return { ...base, verdict: "unverifiable", reason: `SAIHM looked at a part of the memories only (${r.missing ?? "some"} not looked at${r.reason !== undefined ? `: ${r.reason}` : ""}): the cell may be among the others` };
   if (r.bodies.length >= r.cap) return { ...base, verdict: "unverifiable", reason: `probe result reached the transport's cap (${r.cap}); absence beyond a cap is not evidence` };
   return { ...base, verdict: "suspect", reason: "the substrate returned the probe's matches without this cell and no erasure line was seen: withheld, not erased" };
 }
@@ -64,6 +65,7 @@ export interface ListingEvidence {
   readonly complete: boolean;
   readonly startedAtMs: number;
   readonly cells: ReadonlyMap<string, { readonly seq: string | null; readonly commitment?: string }>;
+  readonly needNewer?: number;
 }
 
 const DECIMAL_SEQ = /^\d+$/;
@@ -72,6 +74,7 @@ export interface ListingPageInput {
   readonly cells: readonly { readonly cellId: string; readonly seq: string | null; readonly commitment?: string }[];
   readonly next: string | null;
   readonly servedBy?: string;
+  readonly needNewer?: number;
 }
 
 export interface CollectedListing extends ListingEvidence {
@@ -92,6 +95,7 @@ export async function collectListing(
   const seenNext = new Set<string>();
   let after: string | undefined;
   let pages = 0;
+  let needNewer = 0;
   const partial = (incompleteReason: string): CollectedListing => ({ complete: false, startedAtMs, cells, pages, incompleteReason });
   for (;;) {
     if (pages >= maxPages) return partial(`the page budget (${maxPages}) ran out before the last page`);
@@ -107,7 +111,8 @@ export async function collectListing(
       if (cells.has(c.cellId)) return partial("an id was listed twice: the listing is not consistent");
       cells.set(c.cellId, c.commitment !== undefined ? { seq: c.seq, commitment: c.commitment } : { seq: c.seq });
     }
-    if (page.next === null) return { complete: true, startedAtMs, cells, pages };
+    needNewer = Math.max(needNewer, page.needNewer ?? 0);
+    if (page.next === null) return { complete: true, startedAtMs, cells, pages, ...(needNewer > 0 ? { needNewer } : {}) };
     if (page.next === after || seenNext.has(page.next)) return partial("`next` did not move forward");
     seenNext.add(page.next);
     after = page.next;
@@ -132,6 +137,9 @@ export function decideFromListing(c: ListingCandidate, l: ListingEvidence): Reco
   if (c.writtenAtMs !== undefined && c.writtenAtMs >= l.startedAtMs) {
     return { ...base, verdict: "unverifiable", reason: "confirmed after the listing started: the listing may have passed its id before it existed" };
   }
+  if (l.needNewer !== undefined && l.needNewer > 0) {
+    return { ...base, verdict: "suspect", reason: `absent from the listing, which leaves out ${l.needNewer} memories only a newer SAIHM client can read: it may be one of them, so it is withheld, not erased` };
+  }
   return { ...base, verdict: "erased", reason: "absent from a complete listing — erased, recorded incomplete: a listing cannot show how a cell disappeared" };
 }
 
@@ -152,8 +160,12 @@ export function summarize(method: ReconcileEvidence, decisions: readonly Reconci
   }
   const refetch = decisions.filter((d) => d.refetch === true).length;
   if (refetch > 0) notes.push(`${refetch} copied row(s) live at a NEWER version: fetched again`);
-  if (suspect > 0) notes.push(`${suspect} copied row(s) WITHHELD: the substrate no longer returns them for their own text and no erasure line was seen — served again when a later run finds them`);
-  if (unverifiable > 0) notes.push(`${unverifiable} candidate(s) UNVERIFIABLE (not listed, a partial listing, written during the listing, capped or failed probe, or no probe): unchanged, still served`);
+  if (suspect > 0) {
+    notes.push(method === "listing"
+      ? `${suspect} copied row(s) WITHHELD: absent from a version listing that leaves out memories only a newer SAIHM client can read — update that client; served again when a later run finds them`
+      : `${suspect} copied row(s) WITHHELD: the substrate no longer returns them for their own text and no erasure line was seen — served again when a later run finds them`);
+  }
+  if (unverifiable > 0) notes.push(`${unverifiable} candidate(s) UNVERIFIABLE (not listed, a partial listing, written during the listing, a probe that was capped, failed or looked at a part of the memories only, or no probe): unchanged, still served`);
   if (deferred > 0) notes.push(`${deferred} candidate(s) DEFERRED by the per-run probe budget: unchanged, still served`);
   for (const n of extraNotes) notes.push(n);
   return { method, checked: decisions.length, live, erased, suspect, unverifiable, deferred, decisions, notes };

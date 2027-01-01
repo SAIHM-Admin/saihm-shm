@@ -7,6 +7,7 @@ import { parseArgs } from "node:util";
 import { socketPathProblem } from "../host/socket_path.js";
 import { isPaidSubscriptionTier, isSaihmAccountTier } from "../entitlement/entitlement.js";
 import { homeBefore } from "../host/down_notice.js";
+import { howItStarts, startsItself } from "../host/start_service.js";
 import { FREE_PLAN_LINE, NODE_FLOOR, homePaths, nodeVersionProblem, octal, packageRoot, packageVersion, parseShmHookCommand, pathFact, printable, printableLine, shmHome, stableNodePath, storeKeyProblem } from "./home.js";
 import { hasOwnSetup, repositoryOf, servesFolder } from "./places.js";
 
@@ -27,12 +28,13 @@ export interface StatusEnv {
 
 export type ServiceProbe =
   | { readonly answering: false; readonly reason: string }
-  | { readonly answering: true; readonly status: number; readonly tier?: string; readonly version?: string; readonly degraded?: true; readonly lastError?: string; readonly hookInputs?: HookInputsSeen };
+  | { readonly answering: true; readonly status: number; readonly tier?: string; readonly version?: string; readonly itself?: true; readonly degraded?: true; readonly lastError?: string; readonly hookInputs?: HookInputsSeen };
 
 export interface HookInputsSeen {
   readonly inputs: number;
   readonly byOutcome: Readonly<Record<string, Readonly<Record<string, number>>>>;
   readonly last?: { readonly at: string; readonly outcome: string; readonly reason?: string };
+  readonly unlooked?: number;
 }
 
 const countOf = (v: unknown): number | undefined => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : undefined);
@@ -61,7 +63,8 @@ export function hookInputsOf(v: unknown): HookInputsSeen | undefined {
   const outcome = textOf(lo?.["outcome"]);
   const reason = textOf(lo?.["reason"]);
   const last = at !== undefined && outcome !== undefined ? { at, outcome, ...(reason !== undefined ? { reason } : {}) } : undefined;
-  return { inputs, byOutcome, ...(last !== undefined ? { last } : {}) };
+  const unlooked = countOf(o["unlooked"]);
+  return { inputs, byOutcome, ...(last !== undefined ? { last } : {}), ...(unlooked !== undefined && unlooked > 0 ? { unlooked } : {}) };
 }
 
 export function hookInputsLine(h: HookInputsSeen): string {
@@ -75,7 +78,9 @@ export function hookInputsLine(h: HookInputsSeen): string {
     return reasons.length === 0 ? `${named(outcome)} ${total}` : `${named(outcome)}: ${reasons.join(", ")}`;
   });
   const last = h.last !== undefined ? `; the last at ${printable(h.last.at)}: ${named(h.last.outcome)}${h.last.reason !== undefined ? ` (${printable(h.last.reason)})` : ""}` : "";
-  return `hook inputs: ${h.inputs} since the service started (${parts.join("; ")})${last}`;
+  const refused = (h.byOutcome["off"]?.["foreign-session"] ?? 0) > 0 && Object.entries(h.byOutcome).every(([outcome, per]) => outcome === "ignored" || (outcome === "off" && Object.keys(per).every((r) => r === "foreign-session")));
+  const hurried = h.unlooked !== undefined ? `; for ${h.unlooked} the time didn't last to go through all the notes that might fit (this computer is slow or was busy)` : "";
+  return `hook inputs: ${h.inputs} since the service started (${parts.join("; ")})${last}${hurried}${refused ? "; none came from a session of a project of this SHM home: run `shm setup` in the project where you work. If you have, Claude Code keeps that project's sessions in a folder SHM doesn't expect" : ""}`;
 }
 
 const MAX_HEALTH_BYTES = 64 * 1024;
@@ -114,6 +119,7 @@ export function probeService(socketPath: string, timeoutMs = 2000): Promise<Serv
         res.on("end", () => {
           let tier: string | undefined;
           let version: string | undefined;
+          let itself = false;
           let degraded = false;
           let lastError: string | undefined;
           let hookInputs: HookInputsSeen | undefined;
@@ -122,12 +128,13 @@ export function probeService(socketPath: string, timeoutMs = 2000): Promise<Serv
             const o = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
             if (isSaihmAccountTier(o["tier"])) tier = o["tier"];
             if (typeof o["version"] === "string" && /^\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[0-9A-Za-z.-]{1,40})?$/.test(o["version"])) version = o["version"];
+            itself = o["itself"] === true;
             degraded = o["degraded"] === true;
             if (degraded && typeof o["lastError"] === "string") lastError = o["lastError"];
             hookInputs = hookInputsOf(o["hookInputs"]);
           } catch {
           }
-          done({ answering: true, status, ...(tier !== undefined ? { tier } : {}), ...(version !== undefined ? { version } : {}), ...(degraded ? { degraded: true as const } : {}), ...(lastError !== undefined ? { lastError } : {}), ...(hookInputs !== undefined ? { hookInputs } : {}) });
+          done({ answering: true, status, ...(tier !== undefined ? { tier } : {}), ...(version !== undefined ? { version } : {}), ...(itself ? { itself: true as const } : {}), ...(degraded ? { degraded: true as const } : {}), ...(lastError !== undefined ? { lastError } : {}), ...(hookInputs !== undefined ? { hookInputs } : {}) });
         });
         res.on("error", () => done({ answering: false, reason: "the answer broke off" }));
       },
@@ -185,17 +192,20 @@ export async function statusLines(env: StatusEnv, seen?: { answering?: boolean }
   if (seen !== undefined) seen.answering = probe.answering && probe.status === 200;
   if (!probe.answering) {
     lines.push(`service: not answering on ${printable(p.socket)} (${probe.reason})`);
+    if (pathFact(p.home).kind === "dir") lines.push(...howItStarts(p.socket));
     lines.push("tier: unknown (the service is not answering)");
   } else {
     const notes = [...(probe.status === 200 ? [] : [`HTTP ${probe.status}`]), ...(probe.degraded === true ? ["degraded: its last rebuild failed and an older index is serving; it tries again by itself"] : [])];
     lines.push(`service: answering on ${printable(p.socket)}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`);
     const own = packageVersion(packageRoot());
-    lines.push(probe.version === own ? `service version: ${own}` : `service version: ${probe.version ?? VERSION_UNSAID}; to use ${printable(own)}, stop the service, then run: ${printable(thisVersion(own, p.socket, env.homeDir, "serve"))}`);
+    lines.push(probe.version === own ? `service version: ${own}` : `service version: ${probe.version ?? VERSION_UNSAID}; to use ${printable(own)}, ${probe.itself === true ? `run: ${printable(thisVersion(own, p.socket, env.homeDir, "setup"))}` : `stop the service, then run: ${printable(thisVersion(own, p.socket, env.homeDir, "serve"))}`}`);
+    if (probe.itself === true) lines.push("who started it: SHM, with a session or a prompt; it ends after 12 hours without one, and shm stop ends it at once");
     if (probe.lastError !== undefined) lines.push(`service: the reason it gives: ${printable(probe.lastError, 600)}`);
     lines.push(probe.tier !== undefined ? `tier: ${probe.tier} (as the service reports it)` : "tier: the service did not report one");
     if (probe.tier !== undefined && !isPaidSubscriptionTier(probe.tier)) lines.push(FREE_PLAN_LINE);
     if (probe.hookInputs !== undefined) lines.push(hookInputsLine(probe.hookInputs));
   }
+  lines.push(...unitNotes(env.homeDir, packageVersion(packageRoot()), startsItself(p.home)));
   const sockets: string[] = [];
   lines.push(...hookLines(resolve(env.cwd ?? process.cwd(), env.projectDir ?? "."), { path: env.nodePath ?? process.execPath, version: env.nodeVersion, shm: packageVersion(packageRoot()) }, sockets));
   for (const sock of sockets.filter((x) => x !== p.socket)) {
@@ -203,6 +213,14 @@ export async function statusLines(env: StatusEnv, seen?: { answering?: boolean }
     lines.push(`hooks: their socket ${printable(sock)} is not this SHM home's (${printable(p.home)}); service there: ${other.answering ? "answering" : `not answering (${other.reason}); until it does, this project's prompts go on without notes (run shm serve with the XDG_DATA_HOME of that home)`}`);
   }
   return lines;
+}
+
+export function unitNotes(homeDir: string, version: string, itself: boolean): readonly string[] {
+  return [join(homeDir, ".config", "systemd", "user", "shm.service"), join(homeDir, "Library", "LaunchAgents", "net.saihm.shm.plist")].flatMap((file) => {
+    const f = pathFact(file, { withText: true, follow: true }), said = (f.kind === "file" ? f.text ?? "" : "").replace(/<!--.*?-->/gs, "").replace(/^[ \t]*[#;].*$/gm, "");
+    const starts = /@saihm\/shm@(\d{1,5}\.\d{1,5}\.\d{1,5}(?:-[0-9A-Za-z.-]{1,40})?)(?![0-9A-Za-z.-])/.exec(said)?.[1];
+    return starts === undefined || starts === version ? [] : [`note: ${printable(file)} starts SHM ${starts}: change the version in it to ${version}${itself ? ", or delete it, since SHM starts its service by itself now" : ""}`];
+  });
 }
 
 function realOr(dir: string): string {
@@ -273,7 +291,8 @@ export function hookLines(project: string, current: { readonly path: string; rea
   }
   for (const client of [...new Set(parsed.map((p) => p.client))]) {
     if (pathFact(client, { follow: true }).kind !== "file") lines.push(`hooks: hook client ${printable(client)} no longer exists; these entries fail on every prompt and tool call (run shm setup again)`);
-    const made = /\/app\/([^/]+)\/dist\/host\/cli\.js$/.exec(client)?.[1];
+    const copyOf = (path: string): string | undefined => /\/app\/([^/]+)\/dist\/host\/cli\.js$/.exec(path)?.[1];
+    const leads = copyOf(realOr(client)), made = copyOf(client) !== "current" ? copyOf(client) : leads === "current" ? undefined : leads;
     if (made !== undefined && current.shm !== undefined && made !== current.shm) {
       const newer = made.localeCompare(current.shm, "en", { numeric: true }) > 0;
       lines.push(`hooks: they run the hook client of SHM ${printable(made)}, ${newer ? `newer than this command (${printable(current.shm)}): run status and setup of SHM ${printable(made)}` : `and this is SHM ${printable(current.shm)}: run its setup in ${printable(here)}`}`);

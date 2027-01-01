@@ -4,7 +4,11 @@ import type { InjectionBudget, InjectionResult } from "../inject/proactive_injec
 import { deriveActionCue, type PendingAction } from "../inject/action_cue.js";
 import type { Scope, ScopeSpec } from "../retrieval/scope.js";
 import type { MemorySession, WorkstreamAccount } from "../session/memory_session.js";
-import { DEFAULT_ANSWER_CONFIG } from "../answer/answer_layer.js";
+import { DEFAULT_ANSWER_CONFIG, type Around, type Passages, type RankRetriever } from "../answer/answer_layer.js";
+import { CHARACTERS, MOST_OTHERS, ON_TOP, partsOf, placeOf, shownParts } from "../inject/parts.js";
+import { ANSWERS, answering, UNSAID, firstOf, placed } from "../retrieval/inside.js";
+import type { RankedHit } from "../retrieval/semantic.js";
+import { SessionClosedError } from "../retrieval/session_closed.js";
 import { LatencyRecorder, SERVICE_TIERS, evaluateServiceLevel, evaluateTierLevel, type ServiceLevel, type ServiceLevelVerdict, type TierLevelVerdict } from "./service_level.js";
 import type { Tier } from "../tiers/membership.js";
 import { readNow, type BodyNow } from "../answer/bodies_now.js";
@@ -38,6 +42,7 @@ export type ServiceHealth = ResidentHealth & { readonly serviceLevels?: readonly
 
 export const RECALL_TEXT_MAX_K = 20;
 export const RECALL_TEXT_MAX_CHARS = 2000;
+export const RECALL_TEXT_ON_TOP = ON_TOP;
 const RECALL_SPARE = 50;
 
 export interface RecallRequest {
@@ -50,11 +55,15 @@ export interface RecallRequest {
 export interface RecallHit {
   readonly cellId: string;
   readonly rank: number;
+  readonly score?: number;
   readonly derived?: true;
   readonly supersededBy?: string;
   readonly retiredBy?: string;
   readonly text?: string;
+  readonly more?: number;
   readonly truncated?: true;
+  readonly passage?: string;
+  readonly others?: readonly string[];
   readonly partial?: true;
   readonly textUnavailable?: "unavailable" | "fetch-failed";
   readonly textUnavailableCause?: string;
@@ -77,7 +86,7 @@ export function parseRecallTextFlag(values: readonly string[]): boolean | undefi
   throw new ServiceError(400, "text must be 1 or 0");
 }
 
-async function withTexts(session: Pick<MemorySession, "bodies" | "bus">, hits: readonly RecallHit[]): Promise<RecallHit[]> {
+async function withTexts(session: Pick<MemorySession, "bodies" | "bus">, hits: readonly RecallHit[], passages: Passages): Promise<RecallHit[]> {
   const erasedDuring = new Set<string>();
   const unsubscribe = session.bus.subscribeOwn((cellId) => {
     erasedDuring.add(cellId);
@@ -104,14 +113,52 @@ async function withTexts(session: Pick<MemorySession, "bodies" | "bus">, hits: r
   return hits.map((h) => {
     const b = byId.get(h.cellId);
     if (b === undefined || typeof b.plaintext !== "string" || erasedDuring.has(h.cellId)) return { ...h, textUnavailable: "unavailable" as const };
-    return { ...h, ...recallHead(b.plaintext), ...(b.partial === true ? { partial: true as const } : {}) };
+    return { ...h, ...recallText(b.plaintext, passages.get(h.cellId), passages.around?.get(h.cellId)), ...(b.partial === true ? { partial: true as const } : {}) };
   });
 }
 
-function recallHead(text: string): { readonly text: string; readonly truncated?: true } {
-  const cps = Array.from(text.slice(0, 2 * (RECALL_TEXT_MAX_CHARS + 1)));
-  const cut = cps.length > RECALL_TEXT_MAX_CHARS;
-  return { text: (cut ? cps.slice(0, RECALL_TEXT_MAX_CHARS) : cps).join(""), ...(cut ? { truncated: true as const } : {}) };
+function recallText(text: string, passage: string | undefined, around?: Around): Pick<RecallHit, "text" | "more" | "truncated" | "passage" | "others"> {
+  const cut = Array.from(text.slice(0, 2 * (RECALL_TEXT_MAX_CHARS + 1))).length > RECALL_TEXT_MAX_CHARS;
+  const others = (around?.also ?? []).map((o) => o.passage).filter((o) => text.includes(o)).slice(0, MOST_OTHERS), said = passage !== undefined && text.includes(passage) ? { passage, ...(others.length === 0 ? {} : { others }) } : {};
+  if (!cut) return { text, ...said };
+  const its = partsOf(text, RECALL_TEXT_MAX_CHARS, passage === undefined ? undefined : placeOf(text, passage, around), false, CHARACTERS, RECALL_TEXT_ON_TOP);
+  return { text: shownParts(text, its), ...(its.more === undefined ? {} : { more: its.more }), truncated: true, ...said };
+}
+
+const orNone = <T>(look: Promise<readonly T[]>): Promise<readonly T[]> => look.catch((err: unknown) => {
+  if (err instanceof SessionClosedError) throw err;
+  return [];
+});
+
+type Found = Map<string, string> & { readonly around: Map<string, Around> };
+const noneYet = (): Found => Object.assign(new Map<string, string>(), { around: new Map<string, Around>() });
+function put(to: Found, cellId: string, passage: string, around: Around | undefined): void {
+  to.set(cellId, passage);
+  if (around !== undefined) to.around.set(cellId, around);
+  else to.around.delete(cellId);
+}
+
+async function withInside(session: Pick<MemorySession, "answerRetriever" | "retriever">, q: string, hits: readonly RankedHit[], opts: { readonly asOfEpoch?: number }, by: Found): Promise<readonly RankedHit[]> {
+  const rr = session.answerRetriever, best = hits[0]?.score;
+  if (rr.inside === undefined || best === undefined || best >= UNSAID) return hits;
+  const order = hits.map((h) => h.cellId), byId = new Map(hits.map((h) => [h.cellId, h]));
+  const found = await orNone(rr.inside(q, { ...opts, also: firstOf(order) }));
+  const { order: all, came } = placed(order, (id) => byId.get(id)?.score ?? -Infinity, found, -Infinity);
+  for (const h of session.retriever.hitsOf(new Set(came.map((c) => c.cellId).filter((id) => !byId.has(id))), opts)) byId.set(h.cellId, h);
+  for (const { cellId, passage, around } of came) if (!by.has(cellId)) put(by, cellId, passage, around);
+  for (const { cellId, score } of found) {
+    const hit = byId.get(cellId);
+    if (hit !== undefined && (score >= ANSWERS || by.has(cellId))) byId.set(cellId, { ...hit, score: Math.max(score, hit.score ?? -Infinity) });
+  }
+  return all.flatMap((id) => byId.get(id) ?? []);
+}
+
+const RECALL_PASSAGES = 30;
+const RECALL_EACH = 5;
+
+async function passagesOf(rr: RankRetriever, q: string, cellIds: readonly string[], opts: { readonly asOfEpoch?: number }): Promise<Passages> {
+  if (rr.inside === undefined || cellIds.length === 0) return noneYet();
+  return answering(await orNone(rr.inside(q, { ...opts, among: new Set(cellIds), each: Math.min(RECALL_EACH, Math.ceil(RECALL_PASSAGES / cellIds.length)), pool: RECALL_PASSAGES })));
 }
 
 export interface PreactRequest {
@@ -228,11 +275,14 @@ export class ServiceHandlers {
       const selOpts = { ...(req.asOfEpoch !== undefined ? { asOfEpoch: req.asOfEpoch } : {}) };
       const rr = session.answerRetriever;
       const detailed = typeof rr.selectDetailed === "function";
+      const by = noneYet();
       const ranked = async (maxK: number): Promise<RecallHit[]> => {
         if (typeof rr.selectDetailed !== "function") return (await rr.select(q, { ...selOpts, maxK })).map((cellId, i) => ({ cellId, rank: i + 1 }));
-        return (await rr.selectDetailed(q, { ...selOpts, maxK })).map((h, i) => ({
+        const hits = await rr.selectDetailed(q, { ...selOpts, maxK });
+        return (await withInside(session, q, hits, selOpts, by)).slice(0, maxK).map((h, i) => ({
           cellId: h.cellId,
           rank: i + 1,
+          ...(h.score !== undefined ? { score: Math.round(h.score * 100) / 100 } : {}),
           ...(h.derived === true ? { derived: true as const } : {}),
           ...(h.supersededBy !== undefined ? { supersededBy: h.supersededBy } : {}),
           ...(h.retiredBy !== undefined ? { retiredBy: h.retiredBy } : {}),
@@ -241,20 +291,25 @@ export class ServiceHandlers {
       const hits = await ranked(k);
       const ms = Date.now() - t0;
       if (!withText) return { q, k, ms, detailed, hits };
-      let shown = await this.textsOf(session, hits.slice(0, k));
-      if (shown.length < k && hits.length >= k) shown = (await this.textsOf(session, await ranked(k + RECALL_SPARE))).slice(0, k);
+      const texts = async (some: readonly RecallHit[]): Promise<RecallHit[]> => {
+        const its = await passagesOf(rr, q, some.slice(0, RECALL_TEXT_MAX_K).map((h) => h.cellId), selOpts), all = noneYet();
+        for (const found of [by, its]) for (const [cellId, passage] of found) put(all, cellId, passage, found.around?.get(cellId));
+        return this.textsOf(session, some, all);
+      };
+      let shown = await texts(hits.slice(0, k));
+      if (shown.length < k && hits.length >= k) shown = (await texts(await ranked(k + RECALL_SPARE))).slice(0, k);
       return { q, k, ms, detailed, hits: shown, text: true };
     });
   }
 
-  private async textsOf(session: MemorySession, hits: readonly RecallHit[]): Promise<RecallHit[]> {
+  private async textsOf(session: MemorySession, hits: readonly RecallHit[], passages: Passages): Promise<RecallHit[]> {
     const { bodyNow } = this.opts;
-    if (bodyNow === undefined) return withTexts(session, hits);
+    if (bodyNow === undefined) return withTexts(session, hits, passages);
     const { now, unread } = await readNow(hits.map((h) => h.cellId), bodyNow);
-    const kept = unread.size === 0 ? [] : await withTexts(session, hits.filter((h) => unread.has(h.cellId)));
+    const kept = unread.size === 0 ? [] : await withTexts(session, hits.filter((h) => unread.has(h.cellId)), passages);
     const shown = hits.flatMap((h) => {
       const body = now.get(h.cellId);
-      return body !== undefined ? [{ ...h, ...recallHead(body.plaintext) }] : kept.filter((x) => x.cellId === h.cellId).slice(0, 1);
+      return body !== undefined ? [{ ...h, ...recallText(body.plaintext, passages.get(h.cellId), passages.around?.get(h.cellId)) }] : kept.filter((x) => x.cellId === h.cellId).slice(0, 1);
     });
     return shown.map((h, i) => ({ ...h, rank: i + 1 }));
   }

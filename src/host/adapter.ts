@@ -1,11 +1,12 @@
-import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { buildInjectionContext, fenceSafeId } from "../answer/context.js";
+import { buildInjectionContext, fenceSafeId, neutralize } from "../answer/context.js";
 import type { RecalledBody } from "../saihm_client/types.js";
 import { deriveActionCue, type ActionCueOptions } from "../inject/action_cue.js";
 import { typedAndPasted } from "../inject/prompt_cues.js";
+import type { Around, Beside, Passages } from "../answer/answer_layer.js";
+import { BYTES, type Measure, ON_TOP, type Parts, partsOf, type Place, placeOf, shownParts, utf8Head } from "../inject/parts.js";
 import { selectNovel, type InjectionCandidate, type InjectionHistory, type NoveltyDecision } from "../inject/novelty.js";
-import type { InjectionBudget, InjectionResult } from "../inject/proactive_injector.js";
+import type { InjectedMemory, InjectionBudget, InjectionResult } from "../inject/proactive_injector.js";
 import { injectionWindowId } from "../inject/window.js";
 import type { Scope } from "../retrieval/scope.js";
 import { TranscriptCompactionCounter, type CompactCountOf } from "./compaction.js";
@@ -13,6 +14,7 @@ import { TranscriptConversation, promptKey, type ConversationOf, type ReplyRef }
 import type { SessionAdmission } from "./sessions.js";
 import { parseHostEvent, type HostEvent, type HostEventName } from "./event.js";
 import { hostReply, type HostHookReply } from "./reply.js";
+import { hasSeen, hasShown, inPart, versionShown } from "./shown.js";
 import { modelSafeText } from "../cli/recall.js";
 
 export const DEFAULT_HOST_TURN_ITEMS = 2;
@@ -46,8 +48,8 @@ export interface HostHookAdapterOptions {
   readonly admitSession: SessionAdmission;
   readonly assemble: (cue: string, budget: InjectionBudget, scope: Scope | undefined, channel: HostChannel) => Promise<InjectionResult>;
   readonly wholeMemory?: (cellId: string) => string | undefined;
-  readonly turn?: { readonly maxItems?: number; readonly maxBytes?: number; readonly scope?: Scope; readonly enabled?: boolean };
-  readonly action?: { readonly maxItems?: number; readonly maxBytes?: number; readonly scope?: Scope; readonly enabled?: boolean; readonly cue?: ActionCueOptions };
+  readonly turn?: { readonly maxItems?: number; readonly maxBytes?: number; readonly moreBytes?: number; readonly scope?: Scope; readonly enabled?: boolean };
+  readonly action?: { readonly maxItems?: number; readonly maxBytes?: number; readonly moreBytes?: number; readonly scope?: Scope; readonly enabled?: boolean; readonly cue?: ActionCueOptions };
   readonly overfetch?: number;
   readonly windows?: number;
   readonly compactCountOf?: CompactCountOf;
@@ -104,11 +106,13 @@ export interface HostTurnRecord {
   readonly channel: HostChannel;
   readonly eventName: HostEventName;
   readonly outcome: HostTurnOutcome;
-  readonly reason?: "no-session-binding" | "foreign-session" | "empty-cue" | "system-notice" | "agent-report" | "disabled" | "no-scope" | "none-cleared" | "all-shown" | "fence-empty" | "over-budget" | "late" | "fault";
+  readonly reason?: "no-session-binding" | "foreign-session" | "empty-cue" | "system-notice" | "agent-report" | "asked-twice" | "disabled" | "no-scope" | "none-cleared" | "all-shown" | "fence-empty" | "over-budget" | "late" | "fault";
   readonly cue: string;
   readonly scope?: string;
   readonly cleared: number;
   readonly ranked: readonly HostRankedMemory[];
+  readonly unlooked?: true;
+  readonly far?: number;
   readonly novel: number;
   readonly shown: number;
   readonly suppressed: number;
@@ -130,6 +134,15 @@ export interface HostTurnRecord {
 
 const posIntElse = (v: number | undefined, dflt: number): number =>
   Number.isInteger(v) && (v as number) > 0 ? (v as number) : dflt;
+
+const AS_SHOWN: Measure = {
+  size: (text) => Buffer.byteLength(neutralize(modelSafeText(text)).text, "utf8"),
+  head: (text, n) => {
+    let head = utf8Head(text, n);
+    for (let size; head !== "" && (size = AS_SHOWN.size(head)) > n; ) head = utf8Head(head, Math.min(Buffer.byteLength(head, "utf8") - 1, Math.floor((Buffer.byteLength(head, "utf8") * n) / size)));
+    return head;
+  },
+};
 
 const byteCap = (v: number | undefined): number =>
   v === Number.POSITIVE_INFINITY ? MAX_HOST_MAX_BYTES : Math.min(posIntElse(v, DEFAULT_HOST_MAX_BYTES), MAX_HOST_MAX_BYTES);
@@ -162,16 +175,6 @@ function beforeDeadline<T>(p: Promise<T>, at: number): Promise<T | typeof LATE> 
   });
 }
 
-function utf8Head(text: string, n: number): string {
-  const units = Math.max(0, n) + 1;
-  const part = text.length > units ? text.slice(0, units) : text;
-  const buf = Buffer.from(part, "utf8");
-  if (buf.length <= n) return text;
-  let end = Math.max(0, n);
-  while (end > 0 && (buf[end]! & 0xc0) === 0x80) end -= 1;
-  return buf.subarray(0, end).toString("utf8");
-}
-
 interface Utf8Size {
   readonly bytes: number;
   readonly exact: boolean;
@@ -184,6 +187,43 @@ function utf8SizeOf(text: string): Utf8Size {
   const lo = text.charCodeAt(units);
   if (hi >= 0xd800 && hi <= 0xdbff && lo >= 0xdc00 && lo <= 0xdfff) units -= 1;
   return { bytes: Buffer.byteLength(text.slice(0, units), "utf8") + (text.length - units), exact: false };
+}
+
+const BESIDE = 8, INSTEAD = 5;
+function withinReach(ranked: readonly InjectedMemory[], cap: number): readonly InjectedMemory[] {
+  const best = Math.max(...ranked.map((m) => m.score ?? -Infinity));
+  return ranked.filter((m, i) => i === 0 || m.alsoAsked === true || m.score === undefined || m.score >= best - (i < cap ? BESIDE : INSTEAD));
+}
+
+const PASSAGES_MS = 400, REPLY_MS = 400;
+
+const TWICE_MS = 10_000;
+
+const MORE = 2;
+
+const longerThan = (text: string, bytes: number): boolean => text.length > bytes || (text.length * 3 > bytes && Buffer.byteLength(text, "utf8") > bytes);
+
+async function passagesFor(raw: InjectionResult, ranked: readonly InjectedMemory[], had: (m: InjectedMemory) => string | undefined, cap: number, maxBytes: number, deadlineAt: number): Promise<Passages> {
+  const long: string[] = [], known = new Map<string, string>(), around = new Map<string, Around>();
+  let news = 0, old = 0;
+  for (const m of ranked) {
+    if (news === cap) break;
+    const before = had(m), whole = m.partial || !longerThan(m.text, maxBytes / (cap + 1));
+    if (before === undefined) news++;
+    if (whole || (before !== undefined && !inPart(before))) continue;
+    if (m.passage !== undefined) known.set(m.cellId, m.passage);
+    if (m.around !== undefined) around.set(m.cellId, m.around);
+    if (before === undefined || ++old <= MORE) long.push(m.cellId);
+  }
+  const asKnown = Object.assign(known, { around });
+  if (raw.passages === undefined || long.length === 0) return asKnown;
+  try {
+    const until = Math.min(performance.now() + PASSAGES_MS, deadlineAt - REPLY_MS), found = await beforeDeadline(raw.passages(long, until), until);
+    if (found === LATE) return asKnown;
+    return Object.assign(new Map([...known, ...found]), { around: new Map([...[...around].filter(([id]) => !found.has(id)), ...(found.around ?? [])]) });
+  } catch {
+    return asKnown;
+  }
 }
 
 interface AuditFacts {
@@ -211,10 +251,10 @@ function auditLine(a: AuditFacts): string {
   );
 }
 
-function cutText(text: string, head: number, size: Utf8Size, cellId: string, wholeMemory?: (cellId: string) => string | undefined): string {
+function cutText(shown: string, size: Utf8Size, cellId: string, wholeMemory?: (cellId: string) => string | undefined): string {
   let where: string | undefined;
   try { where = wholeMemory?.(cellId); } catch { where = undefined; }
-  return `${utf8Head(text, head)}\n[… cut by SHM to fit this turn: ${size.exact ? "" : "at least "}${size.bytes} bytes in all; ${where ?? `recall cell ${cellId}`} for the whole memory]`;
+  return `${shown}\n[… cut by SHM to fit this turn: ${size.exact ? "" : "at least "}${size.bytes} bytes in all; ${where ?? `recall cell ${cellId}`} for the whole memory]`;
 }
 
 export const HOST_SYSTEM_NOTICE = "[SYSTEM NOTIFICATION - NOT USER INPUT]";
@@ -234,29 +274,6 @@ export const SAIHM_CELL_ID_LENGTH = 32;
 export const NOTE_NAME_MAX_BYTES = 255;
 export const NOTE_EXTENSION = ".md";
 export const NOTE_MAX_BYTES = 1_048_576;
-
-function comparable(text: string): string {
-  if (!/^---\r?\n/.test(text)) return text;
-  const end = text.indexOf("\n---", 3);
-  return end < 0 ? text : text.slice(0, end).replace(/\nupdated:[^\n]*/gi, "") + text.slice(end);
-}
-const digestOf = (text: string): string => createHash("sha256").update(text).digest("base64url");
-
-function versionShown(m: { readonly text: string; readonly epoch: number; readonly partial?: boolean }, kept: number | undefined): string {
-  if (m.partial === true) return `${m.epoch}`;
-  const text = comparable(m.text);
-  const n = kept === undefined ? text.length : Math.max(0, kept - (m.text.length - text.length));
-  return `${m.epoch}:${digestOf(text.slice(0, n))}:${n}:${kept === undefined ? "whole" : "cut"}`;
-}
-
-function hasShown(m: { readonly text: string; readonly epoch: number; readonly partial?: boolean }, version: string): boolean {
-  const [hour, digest, n, how] = version.split(":");
-  if (m.partial === true) return hour === String(m.epoch);
-  if (digest === undefined) return false;
-  const text = comparable(m.text);
-  const chars = Number(n);
-  return (how === "cut" ? text.length >= chars : text.length === chars) && digestOf(text.slice(0, chars)) === digest;
-}
 
 const MAX_REPLIES_KEPT = 8;
 
@@ -312,14 +329,16 @@ export function promptReplyFraming(o: {
   const noteId = NOTE_NAME_MAX_BYTES - Buffer.byteLength(NOTE_EXTENSION, "utf8");
   const stem = "x".repeat(o.notes !== undefined ? noteId : Math.max(noteId, cellId.length));
   const where = o.notes !== undefined ? (): string => `read ${join(o.notes!, `${stem}${NOTE_EXTENSION}`)}` : undefined;
-  const enough = bytesOf(cutText("x".repeat(smallest), MIN_HOST_HEAD_BYTES, { bytes: NOTE_MAX_BYTES, exact: true }, stem, where), 1, fenceSafeId(stem), most);
-  return { whole: bytesOf("", 0), cut: bytesOf(cutText("x".repeat(smallest), MIN_HOST_HEAD_BYTES, { bytes: smallest, exact: true }, cellId), 1), enough };
+  const least = "x".repeat(Math.min(smallest, MIN_HOST_HEAD_BYTES));
+  const enough = bytesOf(cutText(least, { bytes: NOTE_MAX_BYTES, exact: true }, stem, where), 1, fenceSafeId(stem), most);
+  return { whole: bytesOf("", 0), cut: bytesOf(cutText(least, { bytes: smallest, exact: true }, cellId), 1), enough };
 }
 
 export class HostHookAdapter {
   private readonly windows = new Map<string, InjectionHistory>();
   private readonly shownWith = new Map<string, WindowPrompts>();
   private readonly held = new WeakMap<object, (finished: boolean) => void>();
+  private readonly asked = new Map<string, number>();
   private readonly maxWindows: number;
   private readonly overfetch: number;
   private readonly compactCountOf: CompactCountOf;
@@ -383,7 +402,9 @@ export class HostHookAdapter {
       windowKnown: false, shownIds: [] as readonly string[], neutralized: false,
       injectedBytes: 0, shownBytes: [] as readonly number[], cut: 0, deferred: 0, maxBytes: null as number | null,
     };
+    let asked: string | undefined;
     const observe = (r: Omit<HostTurnRecord, "elapsedMs">): void => {
+      if (asked !== undefined && (r.outcome === "error" || r.reason === "late")) this.asked.delete(asked);
       try { this.opts.onTurn?.({ ...r, elapsedMs: Math.round(performance.now() - t0) }); } catch { }
     };
     try {
@@ -408,6 +429,12 @@ export class HostHookAdapter {
       const written = event.kind === "prompt" ? hostWrittenPrompt(cue) : undefined;
       if (written !== undefined) { observe({ ...scoped, outcome: "silent", reason: written }); return undefined; }
 
+      if (event.kind === "prompt" && event.promptId !== undefined) {
+        const key = JSON.stringify([event.sessionId, event.agentId, event.promptId, event.prompt]);
+        if (this.askedTwice(key)) { observe({ ...scoped, outcome: "silent", reason: "asked-twice" }); return undefined; }
+        asked = key;
+      }
+
       const deadlineAt = Math.min(t0 + this.deadlineMs, replyBy);
       if (performance.now() > deadlineAt) { observe({ ...scoped, outcome: "silent", reason: "late" }); return undefined; }
       const fetchItems = Math.max(this.overfetch, Math.min(posIntElse(cfg?.maxItems, channel === "turn" ? DEFAULT_HOST_TURN_ITEMS : DEFAULT_HOST_ACTION_ITEMS), MAX_HOST_ITEMS));
@@ -421,6 +448,7 @@ export class HostHookAdapter {
         unrenderable: raw.injected.length - renderable.length,
         belowFloor: raw.dropped.filter((d) => d.reason === "below-floor").length,
         ...(raw.relevanceFloor !== undefined ? { floor: raw.relevanceFloor } : {}),
+        ...(raw.unlooked === true ? { unlooked: true as const } : {}),
       };
       const followed = event.agentId !== undefined ? undefined : this.conversationOf?.(event.transcriptPath, event.sessionId, event.promptId);
       if (renderable.length === 0) { observe({ ...counts, outcome: "silent", reason: "none-cleared" }); return undefined; }
@@ -433,19 +461,51 @@ export class HostHookAdapter {
           return n !== undefined ? { compactCount: n } : {};
         })(),
       });
-      const history = windowId === undefined ? undefined : this.windows.get(windowId);
+      let history = windowId === undefined ? undefined : this.windows.get(windowId);
       if (windowId !== undefined && history !== undefined) { this.windows.delete(windowId); this.windows.set(windowId, history); }
       const conversation = windowId === undefined ? undefined : followed;
       const takenBack = conversation?.takenBack;
       const words = event.kind === "prompt" ? promptWords(event.prompt) : undefined;
-      const shownWith = windowId === undefined ? undefined : this.shownWith.get(windowId);
+      let shownWith = windowId === undefined ? undefined : this.shownWith.get(windowId);
+      const gone = new Map<string, boolean>();
       const left = (cellId: string): boolean => {
+        const known = gone.get(cellId);
+        if (known !== undefined) return known;
         const replies = shownWith?.of.get(cellId)?.replies ?? [];
-        return replies.length > 0 && replies.every((reply) => (conversation?.holds(reply) ?? (reply.promptId === undefined || takenBack?.has(reply.promptId) !== true)) === false);
+        const out = replies.length > 0 && replies.every((reply) => (conversation?.holds(reply) ?? (reply.promptId === undefined || takenBack?.has(reply.promptId) !== true)) === false);
+        gone.set(cellId, out);
+        return out;
       };
-      const novelBut = (seenAgain: (cellId: string) => boolean): NoveltyDecision => selectNovel(renderable.map((m) => {
+      const cap = Math.min(posIntElse(cfg?.maxItems, channel === "turn" ? DEFAULT_HOST_TURN_ITEMS : DEFAULT_HOST_ACTION_ITEMS), MAX_HOST_ITEMS);
+      const maxBytes = byteCap(cfg?.maxBytes);
+      const again = new Set<string>();
+      const had = (m: InjectedMemory): string | undefined => {
         const before = history?.shown?.[m.cellId];
-        return { cellId: m.cellId, version: typeof before === "string" && hasShown(m, before) && !seenAgain(m.cellId) ? before : "" };
+        return typeof before === "string" && hasShown(m, before) && !left(m.cellId) && !again.has(m.cellId) ? before : undefined;
+      };
+      const near = withinReach(renderable, cap);
+      const found = await passagesFor(raw, near, had, cap, maxBytes, deadlineAt), passageOf = new Map(found), around = new Map(found.around ?? []);
+      if (windowId !== undefined && this.windows.get(windowId) !== history) {
+        history = this.windows.get(windowId);
+        shownWith = this.shownWith.get(windowId);
+        gone.clear();
+      }
+      for (const m of near) {
+        const before = history?.shown?.[m.cellId], its = around.get(m.cellId)?.also;
+        if (its === undefined || typeof before !== "string" || left(m.cellId) || !hasShown(m, before)) continue;
+        const news = its.filter((o) => !hasSeen(m, before, o.passage, true));
+        if (!hasSeen(m, before, passageOf.get(m.cellId)!)) { around.set(m.cellId, { ...around.get(m.cellId), also: news }); continue; }
+        if (news.length === 0) continue;
+        const [{ passage, ...of }, ...also] = news as [Beside, ...Beside[]];
+        passageOf.set(m.cellId, passage);
+        around.set(m.cellId, { ...of, also });
+      }
+      const free = Math.min(posIntElse(cfg?.moreBytes, cfg?.moreBytes === undefined && cfg?.maxBytes === undefined ? ON_TOP : 0), ON_TOP, MAX_HOST_MAX_BYTES - maxBytes);
+      let onTop = free > 0 ? free : near.some((m) => (around.get(m.cellId)?.also ?? []).length > 0) ? Math.min(ON_TOP, Math.max(0, maxBytes - ON_TOP) >> 2) : 0;
+      const novelBut = (seenAgain: (cellId: string) => boolean): NoveltyDecision => selectNovel(near.map((m) => {
+        const before = history?.shown?.[m.cellId];
+        const passage = passageOf.get(m.cellId);
+        return { cellId: m.cellId, version: typeof before === "string" && hasShown(m, before) && !seenAgain(m.cellId) && (passage === undefined || hasSeen(m, before, passage)) ? before : "" };
       }), history);
       let decision = novelBut(left);
       const guess = new Set<string>();
@@ -455,17 +515,23 @@ export class HostHookAdapter {
           const w = shownWith.of.get(cellId);
           if (w?.prompt === undefined) return false;
           if (!alike.has(w.prompt)) alike.set(w.prompt, samePrompt(w.prompt, words));
-          if (alike.get(w.prompt) === true) guess.add(w.replies.at(-1)?.promptId ?? "");
+          if (alike.get(w.prompt) === true) {
+            guess.add(w.replies.at(-1)?.promptId ?? "");
+            again.add(cellId);
+          }
           return alike.get(w.prompt)!;
         });
       }
-      const cap = Math.min(posIntElse(cfg?.maxItems, channel === "turn" ? DEFAULT_HOST_TURN_ITEMS : DEFAULT_HOST_ACTION_ITEMS), MAX_HOST_ITEMS);
       const taken = decision.novel.slice(0, cap);
-      const funnel = { ...counts, novel: decision.novel.length, suppressed: decision.suppressed.length, windowKnown: windowId !== undefined };
+      const funnel = { ...counts, ...(near.length < renderable.length ? { far: renderable.length - near.length } : {}), novel: decision.novel.length, suppressed: decision.suppressed.length, windowKnown: windowId !== undefined };
       if (taken.length === 0) { observe({ ...funnel, outcome: "silent", reason: "all-shown" }); return undefined; }
 
       const byId = new Map(renderable.map((m) => [m.cellId, m]));
-      const sizes = new Map<object, Utf8Size>();
+      const sizes = new Map<object, Utf8Size>(), places = new Map<string, Place | undefined>();
+      const placeIn = (m: { readonly cellId: string; readonly text: string }): Place | undefined => {
+        if (!places.has(m.cellId)) places.set(m.cellId, passageOf.get(m.cellId) === undefined ? undefined : placeOf(m.text, passageOf.get(m.cellId)!, around.get(m.cellId)));
+        return places.get(m.cellId);
+      };
       const sizeOf = (m: { readonly text: string }): Utf8Size => {
         let s = sizes.get(m);
         if (s === undefined) {
@@ -474,8 +540,7 @@ export class HostHookAdapter {
         }
         return s;
       };
-      const maxBytes = byteCap(cfg?.maxBytes);
-      const tooBigRendering = { ctx: { prompt: "", cellIds: [] as string[], blockCount: 0, neutralized: false, nonce: "" }, additionalContext: "", bytes: Number.POSITIVE_INFINITY, cut: 0, head: undefined as number | undefined, texts: [] as string[], counted: [] as (number | undefined)[] };
+      const tooBigRendering = { parts: new Map<string, Parts>(), ctx: { prompt: "", cellIds: [] as string[], blockCount: 0, neutralized: false, nonce: "" }, additionalContext: "", bytes: Number.POSITIVE_INFINITY, more: 0, cut: 0, head: undefined as number | undefined, texts: [] as string[], counted: [] as (number | undefined)[] };
       const render = (list: readonly InjectionCandidate[], head: number | undefined, empty = false) => {
         if (head === undefined && !empty) {
           let sum = 0;
@@ -485,9 +550,15 @@ export class HostHookAdapter {
             if (m.text.length > maxBytes - sum || (sum += sizeOf(m).bytes) > maxBytes) return tooBigRendering;
           }
         }
-        let cut = 0;
+        const parts = new Map<string, Parts>();
+        const told = list.map((c) => {
+          const m = byId.get(c.cellId), place = m === undefined || head === undefined || head === 0 || sizeOf(m).bytes <= head ? undefined : placeIn(m);
+          return place === undefined ? 0 : partsOf(m!.text, head!, { ...place, also: [], length: 0 }, had(m!) !== undefined, BYTES, onTop, AS_SHOWN).more ?? 0;
+        });
+        let more = 0, toCome = told.reduce((a, b) => a + b, 0);
         const counted: (number | undefined)[] = [];
-        const bodies: RecalledBody[] = list.flatMap((c) => {
+        const bodies: RecalledBody[] = list.flatMap((c, i) => {
+          toCome -= told[i]!;
           const m = byId.get(c.cellId);
           if (m === undefined) return [];
           if (empty) {
@@ -498,21 +569,23 @@ export class HostHookAdapter {
           const whole = size.bytes;
           let text = m.text;
           if (head !== undefined && whole > head) {
-            cut += 1;
-            text = cutText(m.text, head, size, m.cellId, this.opts.wholeMemory);
+            const its = partsOf(m.text, head, placeIn(m), had(m) !== undefined, BYTES, head === 0 ? 0 : Math.max(0, onTop - more - toCome), AS_SHOWN);
+            parts.set(m.cellId, its);
+            more += its.more ?? 0;
+            text = cutText(shownParts(m.text, its), size, m.cellId, this.opts.wholeMemory);
           }
           const isWhole = text === m.text;
           const shownText = modelSafeText(text);
           counted.push(isWhole && shownText === text ? whole : undefined);
           return [{ cellId: fenceSafeId(m.cellId), plaintext: shownText, epoch: m.epoch, tier: m.tier, partial: m.partial || !isWhole }];
         });
-        const ctx = buildInjectionContext(bodies);
+        const ctx = buildInjectionContext(bodies), cut = parts.size;
         const audit = auditLine({
           channel, shown: list.length, scopeName: scope?.name, cleared: renderable.length, floor: raw.relevanceFloor, suppressed: decision.suppressed.length,
-          windowKnown: windowId !== undefined, cut, maxBytes, neutralized: ctx.neutralized, dropped: raw.injected.length - renderable.length,
+          windowKnown: windowId !== undefined, cut, maxBytes: more === 0 ? maxBytes : maxBytes + free, neutralized: ctx.neutralized, dropped: raw.injected.length - renderable.length,
         });
         const additionalContext = ctx.prompt === "" ? "" : `${audit}\n${ctx.prompt}`;
-        return { ctx, additionalContext, bytes: Buffer.byteLength(additionalContext, "utf8"), cut, texts: bodies.map((b) => b.plaintext), counted, head };
+        return { ctx, additionalContext, bytes: Buffer.byteLength(additionalContext, "utf8"), more, cut, texts: bodies.map((b) => b.plaintext), counted, parts };
       };
 
       let count = taken.length;
@@ -528,9 +601,10 @@ export class HostHookAdapter {
       }
       let shown = taken.slice(0, count);
       let r = render(shown, undefined);
-      if (r.bytes > maxBytes) {
+      const over = (x: typeof r): number => x.bytes - maxBytes - (free > 0 ? x.more : 0);
+      if (over(r) > 0) {
         let tries = 0;
-        while (r.bytes > maxBytes) {
+        while (over(r) > 0) {
           if (shown.length > 1 && Math.floor((maxBytes - render(shown, 0, true).bytes) / shown.length) < MIN_HOST_HEAD_BYTES) {
             shown = shown.slice(0, -1);
             r = render(shown, undefined);
@@ -543,14 +617,18 @@ export class HostHookAdapter {
             observe({ ...funnel, outcome: "silent", reason: "over-budget", deferred: taken.length, maxBytes });
             return undefined;
           }
+          if (free === 0) onTop = Math.max(0, Math.min(onTop, (head - MIN_HOST_HEAD_BYTES) * shown.length));
+          const least = head - Math.ceil(onTop / shown.length);
           r = render(shown, head);
-          while (r.bytes > maxBytes && tries < 3) {
+          while (over(r) > 0 && tries < 3) {
             tries += 1;
-            head -= Math.ceil((r.bytes - maxBytes) / shown.length);
+            head -= Math.ceil(over(r) / shown.length);
+            if (free === 0 && tries === 3) head = Math.min(head, least);
             if (head < MIN_HOST_HEAD_BYTES) break;
             r = render(shown, head);
           }
-          if (r.bytes > maxBytes) {
+          if (over(r) > 0 && free === 0 && onTop > 0) { onTop = 0; tries = 0; continue; }
+          if (over(r) > 0) {
             if (shown.length > 1) { shown = shown.slice(0, -1); r = render(shown, undefined); tries = 0; continue; }
             observe({ ...funnel, outcome: "silent", reason: "over-budget", deferred: taken.length, maxBytes });
             return undefined;
@@ -565,21 +643,21 @@ export class HostHookAdapter {
         ...funnel, outcome: "fired", shown: shown.length, shownIds, neutralized: r.ctx.neutralized,
         injectedBytes: r.bytes,
         shownBytes: r.texts.map((x, i) => r.counted[i] ?? Buffer.byteLength(x, "utf8")),
-        cut: r.cut, deferred: taken.length - shown.length, maxBytes,
+        cut: r.cut, deferred: taken.length - shown.length, maxBytes: r.more === 0 ? maxBytes : maxBytes + free,
       });
       const onScreen = shown;
-      const keptOf = (m: { readonly text: string }): number | undefined => (r.head !== undefined && sizeOf(m).bytes > r.head ? utf8Head(m.text, r.head).length : undefined);
+      const versionOf = (cellId: string): string => versionShown(byId.get(cellId)!, r.parts.get(cellId), had(byId.get(cellId)!));
       const flushBase = { channel, eventName: event.eventName, ...who, shownIds };
       const record = (flushed: boolean): void => {
         const late = performance.now() > deadlineAt;
         if (windowId !== undefined && !late) {
           const now = this.windows.get(windowId);
-          const recorded = selectNovel(onScreen.map(({ cellId }) => ({ cellId, version: versionShown(byId.get(cellId)!, keptOf(byId.get(cellId)!)) })), now);
+          const recorded = selectNovel(onScreen.map(({ cellId }) => ({ cellId, version: versionOf(cellId) })), now);
           if (recorded.next !== undefined) this.remember(windowId, recorded.next);
           const prompts = this.shownWith.get(windowId);
           const given: ReplyRef = { nonce: r.ctx.nonce, at: performance.now(), ...(event.promptId !== undefined ? { promptId: event.promptId } : {}), ...(event.kind === "prompt" ? { prompt: promptKey(event.prompt) } : {}) };
           for (const { cellId } of onScreen) {
-            const same = guess.size > 0 || now?.shown?.[cellId] === versionShown(byId.get(cellId)!, keptOf(byId.get(cellId)!));
+            const same = guess.size > 0 || now?.shown?.[cellId] === versionOf(cellId);
             const still = same ? (prompts?.of.get(cellId)?.replies ?? []).slice(1 - MAX_REPLIES_KEPT) : [];
             prompts?.of.set(cellId, { replies: [...still, given], ...(words !== undefined ? { prompt: words } : {}) });
           }
@@ -591,6 +669,7 @@ export class HostHookAdapter {
         try { this.opts.onFlush?.({ ...flushBase, ...outcome, flushed, elapsedMs: Math.round(performance.now() - t0) }); } catch { }
       };
       const unfinished = (): void => {
+        if (asked !== undefined) this.asked.delete(asked);
         try { this.opts.onFlush?.({ ...flushBase, recorded: false, reason: "write-unfinished", flushed: false, elapsedMs: Math.round(performance.now() - t0) }); } catch { }
       };
       const reply = hostReply(event.eventName, r.additionalContext);
@@ -621,6 +700,14 @@ export class HostHookAdapter {
       run(false);
     } catch {
     }
+  }
+
+  private askedTwice(key: string): boolean {
+    const now = performance.now();
+    for (const [k, at] of this.asked) if (now - at > TWICE_MS) this.asked.delete(k); else break;
+    if (this.asked.has(key)) return true;
+    this.asked.set(key, now);
+    return false;
   }
 
   private remember(windowId: string, history: InjectionHistory): void {

@@ -8,6 +8,8 @@ import type { Embedder } from "../embed/types.js";
 import { FlatStore, type VectorStore } from "./vector_store.js";
 import { HnswStore, DEFAULT_HNSW, type HnswParams } from "./hnsw_store.js";
 import { computeVersionSupersededBy } from "./version_supersession.js";
+import { thingsIn, type Things } from "./things.js";
+import { asksHeld, dayPoints, daysAsked, daysOf, monthsOf, type Day } from "./days.js";
 import { holding, read, type Word } from "./words.js";
 
 export interface RrfConfig {
@@ -68,11 +70,21 @@ interface Row {
   readonly retiredBy?: string;
   readonly blank?: true;
   readonly words: readonly Word[];
+  readonly days?: readonly Day[];
+  readonly months?: readonly Day[];
+}
+
+function daysOrNone(cellId: string, text: string, its: (cellId: string, text: string) => readonly Day[] = daysOf): readonly Day[] {
+  try {
+    return its(cellId, text);
+  } catch {
+    return [];
+  }
 }
 
 function rowOf(id: number, cellId: string, label: string, epoch: number): Row {
-  const text = retrievalText(label);
-  return { id, cellId, tokens: tokenize(text), epoch, derived: isDerivedLabel(label), ...(/[\p{L}\p{N}]/u.test(text) ? {} : { blank: true as const }), words: read(text) };
+  const text = retrievalText(label), days = daysOrNone(cellId, text), months = daysOrNone(cellId, text, (id, said) => monthsOf(id, said, true));
+  return { id, cellId, tokens: tokenize(text), epoch, derived: isDerivedLabel(label), ...(/[\p{L}\p{N}]/u.test(text) ? {} : { blank: true as const }), words: read(text), ...(days.length > 0 ? { days } : {}), ...(months.length > 0 ? { months } : {}) };
 }
 
 export interface PrecomputedRow {
@@ -114,6 +126,7 @@ export interface RankedHit {
   readonly derived?: true;
   readonly retiredBy?: string;
   readonly matched?: MatchProvenance;
+  readonly score?: number;
   readonly ingestEpoch?: number;
 }
 
@@ -567,11 +580,30 @@ export class SemanticRetriever {
     return { vector: q0, modelId: this.embedder.modelId };
   }
 
+  private admitted(row: Row, on: AdmissionOpts): boolean {
+    return !(on.asOfEpoch !== undefined && !(row.epoch <= on.asOfEpoch)) && admitsSafely(on.scope, row.cellId) && !this.retiredOut(row, on.scope, on.excludeRetired) && !this.withheld.has(row.cellId);
+  }
+
+  things(words: Iterable<string>, opts: AdmissionOpts = {}): Things {
+    this.assertOpen("things");
+    return thingsIn([...this.byId.values()].filter((row) => this.admitted(row, opts)), words);
+  }
+
+  readable(opts: AdmissionOpts = {}): ReadonlySet<string> {
+    this.assertOpen("readable");
+    return new Set([...this.byId.values()].filter((row) => row.derived !== true && this.admitted(row, opts)).map((row) => row.cellId));
+  }
+
+  hitsOf(cellIds: ReadonlySet<string>, opts: AdmissionOpts = {}): readonly RankedHit[] {
+    this.assertOpen("hitsOf");
+    return [...this.byId.values()].filter((row) => cellIds.has(row.cellId) && this.admitted(row, opts)).map((row) => this.hitOf({ id: row.id, score: 0, dense: false, lexical: false }, opts.scope));
+  }
+
   private async rankByWords(query: string, words: ReadonlyMap<string, number>, cfg: SelectConfig): Promise<ScoredRow[]> {
     if (words.size === 0) return [];
     const place = new Map((await this.rankScored(query, cfg.asOfEpoch, cfg.scope, cfg.excludeRetired, cfg.queryVector)).map((x, i) => [x.id, i])), held = holding(words), arr: ScoredRow[] = [];
     for (const row of this.byId.values()) {
-      if ((cfg.asOfEpoch !== undefined && !(row.epoch <= cfg.asOfEpoch)) || !admitsSafely(cfg.scope, row.cellId) || this.retiredOut(row, cfg.scope, cfg.excludeRetired) || this.withheld.has(row.cellId)) continue;
+      if (!this.admitted(row, cfg)) continue;
       let score = held(row.words).weight;
       if (row.supersededBy !== undefined && admitsSafely(cfg.scope, row.supersededBy)) score *= 1 - this.sup.penalty;
       if (score > 0) arr.push({ id: row.id, score, dense: false, lexical: true });
@@ -629,6 +661,14 @@ export class SemanticRetriever {
       for (const h of lex) inLexical.add(h.id);
       this.rankInto(rrf, lex);
     }
+
+    const asked = daysAsked(query), held = asksHeld(asked), on: Scored[] = [];
+    if (asked.length > 0) for (const row of this.byId.values()) {
+      const own = held && row.months !== undefined ? [...(row.days ?? []), ...row.months] : row.days, score = own === undefined || (within && !within(row.id)) ? 0 : dayPoints(asked, own);
+      if (score > 0) on.push({ id: row.id, score });
+    }
+    for (const h of on) inLexical.add(h.id);
+    this.rankInto(rrf, on);
 
     if (this.sup.penalty > 0) {
       for (const [id, score] of rrf) {

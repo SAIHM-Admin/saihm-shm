@@ -1,6 +1,9 @@
 import { withPool, type Scope, type SelectOpts } from "../retrieval/scope.js";
-import type { RankRetriever, ScoredHit } from "../answer/answer_layer.js";
-import { holding } from "../retrieval/words.js";
+import type { Around, InsideHit, Passages, RankRetriever, ScoredHit } from "../answer/answer_layer.js";
+import { asksHeld, dayless, daysAsked, nearest, speaksOf, yearlyOf } from "../retrieval/days.js";
+import { ANSWERS, answering, LONE, LONE_OWN, REPEATS_BESIDE, UNSAID, firstOf, isOf, placed, stemOf } from "../retrieval/inside.js";
+import type { Things } from "../retrieval/things.js";
+import { asks, asksForOnesOwn, holding, PART, read } from "../retrieval/words.js";
 import type { BodySource } from "../answer/types.js";
 import { SessionClosedError } from "../retrieval/session_closed.js";
 
@@ -23,12 +26,16 @@ export interface InjectedMemory {
   readonly tier: string;
   readonly partial: boolean;
   readonly chars: number;
+  readonly score?: number;
+  readonly alsoAsked?: true;
+  readonly passage?: string;
+  readonly around?: Around;
 }
 
 export interface InjectionDrop {
   readonly cellId: string;
   readonly rank: number;
-  readonly reason: "below-floor" | "unavailable" | "char-budget" | "token-budget";
+  readonly reason: "below-floor" | "unavailable" | "char-budget" | "token-budget" | "another-thing";
   readonly score?: number;
 }
 
@@ -39,6 +46,8 @@ export interface InjectionResult {
   readonly usedChars: number;
   readonly usedTokens?: number;
   readonly dropped: readonly InjectionDrop[];
+  readonly unlooked?: true;
+  readonly passages?: (cellIds: readonly string[], until?: number) => Promise<Passages>;
   readonly relevanceFloor?: number;
   readonly scope?: string;
 }
@@ -46,15 +55,29 @@ export interface InjectionResult {
 export interface CueGroups {
   readonly first?: string;
   readonly beside?: ReadonlyMap<string, number>;
+  readonly around?: ReadonlyMap<string, number>;
+  readonly from?: ReadonlySet<string>;
+  readonly wants?: Wanted;
   readonly tells?: boolean;
   readonly hint?: boolean;
+  readonly inside?: string;
+  readonly told?: readonly string[];
+  readonly wrong?: number;
   readonly groups: readonly (readonly string[])[];
   readonly whole?: string;
   readonly alone?: boolean;
+  readonly people?: readonly string[];
 }
 
 export type CueDeriver = (taskContext: string) => string | CueGroups;
 
+const ONESELF = new RegExp(`^[^\\p{L}]*(?:${[
+  "(?:about|über|à propos de|sobre|su(?: di)?|over) (?:me|myself|mich|moi|mí|mim|mij|the user)(?!\\p{L})",
+  "(?:me|myself|ich|moi|yo|io|eu|ik|(?:the )?user)(?=\\s*[:,;(\u2013\u2014-]|[^\\p{L}\\p{N}]*$)",
+  "(?:the )?user (?:profile|role|background|preferences?|info|context|persona)(?!\\p{L})", "(?:my |mein |mon |mi |il mio |o meu |mijn )?(?:profile?|profil|perfil|profilo|profiel)(?=[^\\p{L}\\p{N}]*$)",
+  "(?:who i am|my details|wer ich bin|qui je suis|quién soy|chi sono|quem sou|wie ik ben)(?!\\p{L})",
+].join("|")})`, "iu");
+const isOneself = ({ cellId, text }: ScoredHit): boolean => ONESELF.test(cellId.slice(cellId.lastIndexOf(":") + 1).replace(/[-_]+/g, " ")) || (text !== undefined && ONESELF.test(text));
 const CUE_POOL = 8;
 const WHOLE_POOL = 30;
 const BESIDE_POOL = 12;
@@ -69,6 +92,80 @@ function shares(texts: ReadonlyMap<string, string>, words: ReadonlyMap<string, n
   const of = holding(words), held = new Map([...texts].map(([id, text]) => [id, of(text).weight])), most = Math.max(1, ...held.values());
   return (id) => Math.min(1, (held.get(id) ?? 0) / (ALIKE * most));
 }
+
+const NO_WORD = 5;
+
+export interface Wanted {
+  readonly text: string;
+  readonly names: readonly string[];
+}
+const MOST_NAMES = 4;
+function withName({ text, names }: Wanted, thingsOf: (words: readonly string[]) => Things): string | undefined {
+  const itself = new Set(read(text).map((x) => x.w)), said = names.map((name) => ({ name, words: read(name).filter((x) => x.tells).map((x) => x.w) })), things = thingsOf(said.flatMap(({ words }) => words));
+  const others = said.map(({ name, words }) => ({ name, kinds: words.flatMap((w) => things(w) ?? []) })).filter(({ kinds }) => kinds.length > 0);
+  if (others.length === 0) return undefined;
+  const meant = others.filter(({ kinds }) => kinds.some((kind) => ![...kind].some((w) => itself.has(w)))).map(({ name }) => name);
+  return meant.length === 0 ? text : `${meant.slice(0, MOST_NAMES).join(" ")}: ${text}`;
+}
+
+function besideDay(question: string, ranked: readonly string[], says: (id: string) => string): string | undefined {
+  const words = (id: string): readonly string[] => read(says(id)).map((x) => x.w), first = words(ranked[0] ?? "");
+  const lacks = read(dayless(question)).filter((x) => x.tells).map((x) => ({ stem: stemOf(x.w), name: x.big })).filter(({ stem }) => !first.some((w) => isOf(stem, w)));
+  const having = (some: typeof lacks): string | undefined => (some.length === 0 ? undefined : ranked.slice(1).find((id) => words(id).some((w) => some.some(({ stem }) => isOf(stem, w)))));
+  return having(lacks.filter(({ name }) => name)) ?? having(lacks);
+}
+
+const BESIDE_A_TIME = -5;
+const NAMED = -4;
+function on(person: string, found: readonly ScoredHit[]): readonly ScoredHit[] {
+  const sure = found.filter((h) => h.score >= ANSWERS), name = read(person).filter((x) => x.tells).map((x) => x.w);
+  if (sure.length > 0 || name.length === 0) return sure;
+  const somewhat = found.filter((h) => h.score >= NAMED);
+  const has = (words: readonly string[]): readonly ScoredHit[] => somewhat.filter((h) => { const its = new Set(read(`${h.cellId} ${h.text ?? ""}`).map((x) => x.w)); return words.every((w) => its.has(w)); }), whole = has(name);
+  return (whole.length > 0 ? whole : has(name.slice(-1))).slice(0, 1);
+}
+
+const AS_WELL = 3;
+
+const TOO_MANY = 4;
+
+function elsewhere(top: readonly string[], question: ReadonlyMap<string, number>, textOf: ReadonlyMap<string, string>, around: ReadonlyMap<string, number>, from: ReadonlySet<string>, thingsOf: (words: ReadonlySet<string>) => Things): ReadonlySet<string> {
+  const out = new Set<string>(), of = holding(around), source = holding(new Map([...from].map((name) => [name, 1]))), sources = new Set([...from].flatMap((name) => name.split(" ")));
+  const about = new Map([...textOf].filter(([id]) => question.has(id) || top.includes(id)).map(([id, text]) =>
+    [id, { ...of(text), tells: new Set(read(text).filter((x) => x.tells).map((x) => x.w)), foreign: from.size > 0 && source(text).weight === 0 }]));
+  const things = thingsOf(new Set([...sources, ...[...about.values()].flatMap((a) => [...a.tells])]));
+  const tooMany = (): boolean => {
+    const names = new Set<string>();
+    for (const id of question.keys()) {
+      const its = about.get(id), name = its?.foreign ? [...its.tells].filter((w) => !PART.has(w) && things(w, id) !== undefined).join(" ") : "";
+      if (name !== "" && names.add(name).size >= TOO_MANY) return true;
+    }
+    return false;
+  };
+  let many: boolean | undefined;
+  for (const id of top) {
+    const score = question.get(id), mine = about.get(id);
+    if (mine === undefined) continue;
+    const its = [...mine.tells].flatMap((w) => {
+      const others = things(w, id);
+      return others === undefined ? [] : [{ w, others: [...others].filter((o) => !mine.tells.has(o)) }];
+    });
+    const unnamed = (is: (thing: (typeof its)[number]) => boolean): typeof its => {
+      const those = its.filter(is);
+      return those.some(({ w }) => mine.words.has(w)) ? [] : those;
+    };
+    const goes = (other: string, s: number): boolean => {
+      const that = about.get(other);
+      if (other === id || that === undefined || s < score! - AS_WELL || mine.names.some((n) => !that.names.includes(n))) return false;
+      return unnamed(({ w, others }) => !that.tells.has(w) && others.some((o) => that.tells.has(o))).some(({ others }) => others.some((o) => that.words.has(o)))
+        || (mine.foreign && that.foreign && unnamed(({ w }) => !that.tells.has(w)).some(({ w }) => !PART.has(w)) && (many ??= tooMany()));
+    };
+    if ((mine.foreign && unnamed(({ others }) => others.some((o) => sources.has(o))).length > 0) || (score !== undefined && [...question].some(([other, s]) => goes(other, s)))) out.add(id);
+  }
+  return out;
+}
+
+const EACH = 5;
 
 const inTurn = <T>(lists: readonly (readonly T[])[]): T[] =>
   Array.from({ length: Math.max(0, ...lists.map((l) => l.length)) }, (_, i) => lists.flatMap((l) => (i < l.length ? [l[i]!] : []))).flat();
@@ -145,11 +242,20 @@ export class ProactiveInjector {
     const floor = wantFloor ? (this.cfg.relevanceFloor as number) : undefined;
 
     const derived = this.deriveCue(taskContext);
-    const { groups: given, whole: all, alone, first, beside, hint = false }: CueGroups = typeof derived === "string" ? { groups: [[derived]] } : derived;
+    const { groups: given, whole: all, alone, first, beside, around = beside, from, wants, inside, told = [], wrong, hint = false, people = [] }: CueGroups = typeof derived === "string" ? { groups: [[derived]] } : derived;
     const whole = all === "" ? undefined : all, head = first === "" ? undefined : first;
     const groups = given.map((g) => g.filter((c) => c !== "")).filter((g) => g.length > 0);
+    let sought = inside;
     if (groups.length === 0 && alone === true && whole !== undefined) groups.push([whole]);
     if (groups.length === 0 && head !== undefined) groups.push([head]);
+    if (wants !== undefined && groups.length > 0 && maxItems > 0 && this.retriever.things !== undefined) {
+      const named = withName(wants, (words) => this.retriever.things!(words, { ...(asOfEpoch !== undefined ? { asOfEpoch } : {}), ...(scope !== undefined ? { scope } : {}) }));
+      if (named !== undefined) {
+        groups[0] = [named, ...groups[0]!];
+        if (sought !== undefined) sought = named;
+      }
+    }
+    const persons = people.length > 0 && groups.length > 0 ? groups.push([...people]) - 1 : -1;
     const cues = groups.flat();
     const several = new Set([...(head !== undefined ? [head] : []), ...cues, ...(whole !== undefined ? [whole] : [])]).size > 1 || beside !== undefined;
     const near = (q: string): string => {
@@ -176,28 +282,80 @@ export class ProactiveInjector {
       },
       maxItems,
     );
-    const scoreOf = new Map<string, number>();
-    let ranked: string[];
+    const scoreOf = new Map<string, number>(), textOf = new Map<string, string>(), passageOf = new Map<string, string>(), aroundOf = new Map<string, Around>(), judged = new Map<string, string>(), ofDay = new Set<string>();
+    const repeated = new Set<string>();
+    let known = -Infinity;
+    let unlooked = false;
+    const hurried = (): void => void (unlooked = true);
+    const lookInside = async (order: readonly string[], best: number, until: number): Promise<string[]> => {
+      if (floor === undefined || this.retriever.inside === undefined || (sought === undefined && told.length === 0)) return [...order];
+      const answers = sought !== undefined && asksHeld(daysAsked(sought)) ? Infinity : Math.max(UNSAID, floor), question = best >= answers ? undefined : sought, toldToo = told.length > 0 && !(known >= answers);
+      if (question === undefined && told.length === 0) return [...order];
+      const fit = order.filter((id) => !(scoreOf.get(id)! < floor));
+      const hits = await this.retriever.inside(question ?? "", { ...selOpts, also: firstOf(fit), told, toldToo, until, unjudged: hurried }).catch((err: unknown) => {
+        if (err instanceof SessionClosedError) throw err;
+        return [];
+      });
+      const { order: all, came } = placed(fit, (id) => scoreOf.get(id)!, hits, floor, asksForOnesOwn(question ?? "") ? LONE_OWN : LONE);
+      for (const { cellId, text } of came) textOf.set(cellId, `${textOf.get(cellId) ?? ""} ${text ?? ""}`);
+      for (const h of hits) {
+        judged.set(h.cellId, `${judged.get(h.cellId) ?? ""} ${h.passage}`);
+        if (h.ofDay === true) ofDay.add(h.cellId);
+      }
+      const shown = new Set<string>();
+      for (const { cellId, score, passage, around, repeats, said } of hits) if ((score >= Math.max(floor, ANSWERS) || came.some((h) => h.cellId === cellId && h.passage === passage)) && !shown.has(cellId)) {
+        shown.add(cellId);
+        if (repeats === true) repeated.add(cellId);
+        passageOf.set(cellId, passage);
+        if (around !== undefined) aroundOf.set(cellId, around);
+        else aroundOf.delete(cellId);
+        scoreOf.set(cellId, Math.max(said === true ? ANSWERS : score, scoreOf.get(cellId) ?? -Infinity));
+      }
+      return [...new Set([...all, ...order])];
+    };
+    const passages = async (cellIds: readonly string[], until = Infinity): Promise<Passages> => answering(await this.retriever.inside!(sought ?? "", { ...selOpts, among: new Set(cellIds), each: EACH, pool: EACH * cellIds.length, told, toldToo: true, until }));
+    let ranked: string[] = [], also: string | undefined;
+    const question = head ?? groups[0]![0]!, days = floor === undefined ? [] : daysAsked(question), dated = days.length > 0, another = days.length > 1 || days[0]?.each === true;
+    const share = (): void => {
+      if (asksHeld(days)) ranked = ranked.filter((id) => ofDay.has(id) || !(scoreOf.get(id)! < BESIDE_A_TIME) || speaksOf(days, id, `${textOf.get(id) ?? ""} ${judged.get(id) ?? ""}`));
+      const fit = !dated || !ofDay.has(ranked[0] ?? "") ? [] : ranked.filter((id) => !(scoreOf.get(id)! < floor!));
+      if (fit.length > 0 && !(another && ofDay.has(fit[1] ?? ""))) {
+        const elsewhen = yearlyOf(ranked, nearest(days), question), isElse = (id: string): boolean => !ofDay.has(id) && !elsewhen.has(id);
+        also = besideDay(question, fit, (id) => `${id} ${textOf.get(id) ?? ""} ${passageOf.get(id) ?? ""}`) ?? (asksHeld(days) ? fit.find((id) => isElse(id) && scoreOf.get(id)! >= BESIDE_A_TIME) : days.every((d) => d.passing === true) && asks(dayless(question)) ? fit.find(isElse) : undefined);
+      }
+      if (also !== undefined) ranked = [ranked[0]!, also, ...ranked.slice(1).filter((id) => id !== also)];
+    };
     if (several && typeof this.retriever.selectScored === "function") {
       const time = this.cfg.cueTimeMs ?? Infinity;
       const start = performance.now(), until = start + time, untilEach = start + 1.75 * time;
       const fits = (s: number): boolean => floor === undefined || !(s < floor);
-      const best = groups.map(() => new Map<string, number>()), own = new Map<string, number>(), textOf = new Map<string, string>();
-      const asked: string[] = [];
-      const keep = (of: Map<string, number>, hits: readonly ScoredHit[]): void => {
+      const best = groups.map(() => new Map<string, number>()), own = new Map<string, number>();
+      const asked: string[] = [], plainly = new Map<string, number>();
+      const has = beside === undefined || floor === undefined ? undefined : holding(beside), pasted = new Set(best.slice(1));
+      let who: string | undefined;
+      const keep = (of: Map<string, number>, found: readonly ScoredHit[], one: string): void => {
+        const all = of !== best[persons] ? found : on(one, found.filter((h) => !isOneself(h))).map((h) => ({ ...h, score: ANSWERS }));
+        if (of === best[persons]) who ??= all[0]?.cellId;
+        const hits = has === undefined || !pasted.has(of) ? all : all.filter((h) => !(h.score < floor! + NO_WORD) || h.text === undefined || has(h.text).weight > 0);
         for (const h of hits) if (h.text !== undefined) textOf.set(h.cellId, h.text);
+        for (const h of hits) if (h.ofDay === true) ofDay.add(h.cellId);
         for (const h of hits) for (const scores of beside !== undefined && of === own ? [of] : [of, scoreOf]) if (!scores.has(h.cellId) || h.score > scores.get(h.cellId)!) scores.set(h.cellId, h.score);
       };
       const unjudged: (readonly [Map<string, number>, readonly ScoredHit[]])[] = [];
-      const ask = async (one: string, of: Map<string, number>, pool = CUE_POOL): Promise<number> => {
-        const words = of === own && beside !== undefined ? { words: beside } : {}, texts = beside !== undefined ? { texts: true } : {};
-        const at = performance.now();
-        const hits = await this.retriever.selectScored!(one, { ...selOpts, maxK: head !== undefined ? pool : Math.min(maxItems, pool), pool, ...words, ...texts });
+      const ask = async (one: string, of: Map<string, number>, pool: number, by: number): Promise<number> => {
+        const words = of === own && beside !== undefined ? { words: beside } : {}, texts = around !== undefined || dated || of === best[persons] ? { texts: true } : {};
+        const at = performance.now(), time = by === Infinity ? {} : { until: by, unjudged: (n: number): void => { left = n; hurried(); } };
+        let left = 0;
+        const hits = await this.retriever.selectScored!(one, { ...selOpts, maxK: head !== undefined ? pool : Math.min(maxItems, pool), pool, ...words, ...texts, ...time });
         if (hits.some((h) => h.score === Infinity)) unjudged.push([of, hits]);
-        else if ("words" in words && hits.length > 0 && hits.every((h) => h.text === undefined)) keep(of, await this.retriever.selectScored!(near(one), { ...selOpts, maxK: pool, pool, ...texts }));
-        else keep(of, hits);
+        else if ("words" in words && hits.length > 0 && hits.every((h) => h.text === undefined)) keep(of, await this.retriever.selectScored!(near(one), { ...selOpts, maxK: pool, pool, ...texts, ...time }), one);
+        else {
+          keep(of, hits, one);
+          if (of === best[0] && one === groups[0]![0]) for (const h of hits) plainly.set(h.cellId, h.score);
+          if (wrong !== undefined && of === best[wrong]) known = Math.max(known, ...hits.map((h) => h.score));
+        }
         asked.push(one);
-        return performance.now() - at;
+        return ((performance.now() - at) * CUE_POOL) / Math.max(1, pool - left);
       };
       let longest = 0;
       try {
@@ -206,21 +364,21 @@ export class ProactiveInjector {
           const end = asked.length < groups.length + (head !== undefined ? 1 : 0) ? untilEach : until;
           if (asked.length > 0 && performance.now() + longest > end) break;
           const pool = of === own && beside !== undefined ? BESIDE_POOL : head !== undefined && of !== own && whole === undefined && cues.length === 1 && performance.now() + (longest * WHOLE_POOL) / CUE_POOL <= end ? WHOLE_POOL : CUE_POOL;
-          longest = Math.max(longest, ((await ask(one, of, pool)) * CUE_POOL) / pool);
+          longest = Math.max(longest, await ask(one, of, pool, end));
         }
         if (whole !== undefined && (alone === true || [...scoreOf.values()].some(fits))) {
           const longer = (whole.length + LABEL_CHARS) / (Math.max(...asked.map((c) => c.length)) + LABEL_CHARS);
           const pool = (asked.includes(whole) ? [WHOLE_POOL] : [WHOLE_POOL, CUE_POOL]).find((n) => performance.now() + (longest * longer * n) / CUE_POOL <= until);
           if (pool !== undefined) {
             best.push(new Map());
-            await ask(whole, best.at(-1)!, pool);
+            await ask(whole, best.at(-1)!, pool, until);
           }
         }
       } catch (err) {
         if (asked.length === 0 || err instanceof SessionClosedError) throw err;
       }
       const judged = scoreOf.size > 0 || (!hint && own.size > 0);
-      if (!judged) for (const [of, hits] of unjudged) keep(of, hits);
+      if (!judged) for (const [of, hits] of unjudged) keep(of, hits, "");
       cue = [...new Set(asked)].join("\n");
       const byScore = (scores: ReadonlyMap<string, number>): [string, number][] => [...scores].sort(([, a], [, b]) => (b > a ? 1 : b < a ? -1 : 0));
       const low = floor ?? -Infinity;
@@ -248,10 +406,29 @@ export class ProactiveInjector {
       }
       const [mine = [], ...others] = lists.map((l) => l.filter(([, s]) => fits(s)));
       ranked = [...(ahead ? [...mine, ...inTurn(others)] : inTurn([mine, ...others])), ...inTurn(lists.map((l) => l.filter(([, s]) => !fits(s))))].map(([id]) => id);
+      ranked = await lookInside([...new Set(ranked)], Math.max(-Infinity, ...plainly.values()), until);
+      if (who !== undefined && ranked.indexOf(who) > 1) ranked = [ranked[0]!, who, ...ranked.slice(1).filter((id) => id !== who)];
+      share();
+      if (around !== undefined && !hint && this.retriever.things !== undefined) {
+        const top = [...new Set(ranked)].filter((id) => fits(scoreOf.get(id)!)).slice(0, maxItems), question = new Map([...plainly, ...[...passageOf.keys()].map((id) => [id, scoreOf.get(id)!] as const)].filter(([, s]) => fits(s)));
+        const other = top.length === 0 ? new Set<string>() : elsewhere(top, question, textOf, around, from ?? new Set(), (words) => this.retriever.things!(words, selOpts));
+        const out = new Set([...other].filter((id) => !repeated.has(id)));
+        if (out.size > 0) {
+          ranked = ranked.filter((id) => !out.has(id) && (top.includes(id) || !fits(scoreOf.get(id)!)));
+          for (const id of out) dropped.push({ cellId: id, rank: top.indexOf(id) + 1, reason: "another-thing", score: scoreOf.get(id)! });
+        }
+      }
     } else if (floor !== undefined) {
-      const scored = await this.retriever.selectScored!(cue, selOpts);
+      const until = performance.now() + (this.cfg.cueTimeMs ?? Infinity), scored = await this.retriever.selectScored!(cue, { ...selOpts, ...(dated ? { texts: true } : {}), ...(until !== Infinity ? { until, unjudged: hurried } : {}) });
       ranked = scored.map((h) => h.cellId);
-      for (const h of scored) if (!scoreOf.has(h.cellId)) scoreOf.set(h.cellId, h.score);
+      for (const h of scored) {
+        if (!scoreOf.has(h.cellId)) scoreOf.set(h.cellId, h.score);
+        if (h.text !== undefined) textOf.set(h.cellId, h.text);
+        if (h.ofDay === true) ofDay.add(h.cellId);
+      }
+      if (wrong !== undefined) known = scored[0]?.score ?? known;
+      ranked = await lookInside([...new Set(ranked)], scored[0]?.score ?? -Infinity, until);
+      share();
     } else {
       ranked = await this.retriever.select(cue, selOpts);
     }
@@ -318,6 +495,9 @@ export class ProactiveInjector {
         tier: body.tier,
         partial: body.partial === true,
         chars,
+        ...(Number.isFinite(scoreOf.get(id)) ? { score: repeated.has(id) ? Math.min(scoreOf.get(id)!, REPEATS_BESIDE) : scoreOf.get(id)! } : {}),
+        ...(id === also ? { alsoAsked: true as const } : {}),
+        ...(passageOf.has(id) && body.plaintext.includes(passageOf.get(id)!) ? { passage: passageOf.get(id)!, ...(aroundOf.has(id) ? { around: aroundOf.get(id)! } : {}) } : {}),
       });
     }
 
@@ -328,6 +508,8 @@ export class ProactiveInjector {
       ...(maxTokens !== undefined ? { usedTokens } : {}),
       ...(floorHeld ? { relevanceFloor: floor } : {}),
       ...(scope !== undefined ? { scope: scope.name } : {}),
+      ...(unlooked ? { unlooked: true as const } : {}),
+      ...((sought !== undefined || told.length > 0) && this.retriever.inside !== undefined && injected.length > 0 ? { passages } : {}),
     };
   }
 }

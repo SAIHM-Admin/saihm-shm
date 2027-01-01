@@ -29,6 +29,15 @@ export interface RecallOptions {
   readonly timeoutMs?: number;
 }
 
+export interface StoredText {
+  readonly cellId: string;
+  readonly text: string;
+  readonly low?: string;
+  readonly start?: number;
+  readonly name?: string;
+  readonly marks?: Uint32Array;
+}
+
 export interface RecallFailing {
   readonly at: number;
   readonly ms: number;
@@ -48,6 +57,7 @@ export interface SaihmReadPort {
   readsCurrentFor?(cellId: string): boolean;
   recallFailing?(cellId: string): RecallFailing | undefined;
   recallOf?(cellId: string, query: string, opts?: RecallOptions): Promise<RecalledBody[]>;
+  texts?(): Iterable<StoredText>;
   recallOwn?(cellId: string): Promise<{ readonly found: OwnCellRead | null; readonly servedBy?: string; readonly asOf?: string }>;
   readShared?(
     sharerAgentIdHash: string,
@@ -61,12 +71,17 @@ export interface ListingPage {
   readonly next: string | null;
   readonly asOf?: string;
   readonly servedBy?: string;
+  readonly needNewer?: number;
 }
 
 export interface RecallAnswer {
   readonly bodies: RecalledBody[];
   readonly servedBy?: string;
   readonly asOf?: string;
+  readonly complete?: boolean;
+  readonly missing?: number;
+  readonly reason?: string;
+  readonly needNewer?: number;
 }
 
 export interface RememberReceipt {
@@ -118,15 +133,29 @@ export type SaihmPort = SaihmReadPort & SaihmWritePort;
 
 export class SaihmTransportError extends Error {
   readonly cause?: unknown;
-  constructor(message: string, cause?: unknown) {
+  readonly code?: string;
+  constructor(message: string, cause?: unknown, code?: string) {
     super(message);
     this.name = "SaihmTransportError";
     if (cause !== undefined) this.cause = cause;
+    if (code !== undefined) this.code = code;
   }
 }
 
+export class PartialAnswerError extends SaihmTransportError {
+  constructor(message: string) {
+    super(message);
+    this.name = "PartialAnswerError";
+  }
+}
+
+export function nothingInAPart(e: unknown): [] {
+  if (e instanceof PartialAnswerError) return [];
+  throw e;
+}
+
 export class NoSaihmIdentityError extends SaihmTransportError {
-  readonly code = "no-identity" as const;
+  override readonly code = "no-identity" as const;
   constructor(readonly clientText: string) {
     super(`the tool reported an error: ${clientText}`);
     this.name = "NoSaihmIdentityError";
@@ -134,7 +163,7 @@ export class NoSaihmIdentityError extends SaihmTransportError {
 }
 
 export class IgnoredParameterError extends SaihmTransportError {
-  readonly code = "ignored-parameter" as const;
+  override readonly code = "ignored-parameter" as const;
   constructor(readonly parameter: string, message: string) {
     super(message);
     this.name = "IgnoredParameterError";

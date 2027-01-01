@@ -6,13 +6,15 @@ import { dirname, isAbsolute } from "node:path";
 import { parseArgs } from "node:util";
 import { socketPathProblem } from "../host/socket_path.js";
 import { homePaths, shmHome } from "./home.js";
-import { RECALL_TEXT_MAX_CHARS, RECALL_TEXT_MAX_K } from "../service/handlers.js";
+import { MOST_OTHERS } from "../inject/parts.js";
+import { RECALL_TEXT_MAX_CHARS, RECALL_TEXT_MAX_K, RECALL_TEXT_ON_TOP } from "../service/handlers.js";
 import { parseFrontmatter } from "../adapter/frontmatter.js";
 
 export const DEFAULT_K = 5;
 export const MAX_K = RECALL_TEXT_MAX_K;
 export const MAX_QUERY_CHARS = 1000;
 export const EXCERPT_MAX_CHARS = 200;
+const PASSAGE_MAX_CHARS = 300;
 export const TEXT_MAX_CHARS = RECALL_TEXT_MAX_CHARS;
 export const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_REPLY_BYTES = 16 * 1024 * 1024;
@@ -53,8 +55,11 @@ export const TEXT_UNAVAILABLE_REASON: Readonly<Record<TextUnavailable, string>> 
 export interface RecalledMemory {
   readonly cellId: string;
   readonly rank: number;
+  readonly score?: number;
   readonly text: string | null;
   readonly truncated?: true;
+  readonly passage?: string;
+  readonly others?: readonly string[];
   readonly partial?: true;
   readonly textUnavailable?: TextUnavailable;
   readonly textUnavailableCause?: string;
@@ -252,11 +257,12 @@ function errorDetail(text: string): string {
 interface RankedHit {
   readonly cellId: string;
   readonly rank: number;
+  readonly score?: number;
   readonly derived?: true;
   readonly supersededBy?: string;
   readonly retiredBy?: string;
   readonly served?:
-    | { readonly text: string; readonly truncated: boolean; readonly partial: boolean }
+    | { readonly text: string; readonly more: number; readonly truncated: boolean; readonly partial: boolean; readonly passage?: string; readonly others?: readonly string[] }
     | { readonly unavailable: "unavailable" | "fetch-failed"; readonly cause?: string };
 }
 
@@ -283,7 +289,7 @@ function parseRecallReply(text: string): { readonly hits: RankedHit[]; readonly 
     if (textMode) {
       const t = o["text"];
       const why = o["textUnavailable"];
-      if (typeof t === "string") served = { text: t, truncated: o["truncated"] === true, partial: o["partial"] === true };
+      if (typeof t === "string") served = { text: t, more: typeof o["more"] === "number" && o["more"] > 0 ? Math.min(Math.floor(o["more"]), RECALL_TEXT_ON_TOP) : 0, truncated: o["truncated"] === true, partial: o["partial"] === true, ...(typeof o["passage"] === "string" ? { passage: o["passage"], ...(Array.isArray(o["others"]) ? { others: o["others"].filter((x) => typeof x === "string").slice(0, MOST_OTHERS) } : {}) } : {}) };
       else if (why === "unavailable" || why === "fetch-failed") {
         const cause = o["textUnavailableCause"];
         served = why === "fetch-failed" && typeof cause === "string" && /^[A-Za-z][A-Za-z0-9_]{0,63}$/.test(cause) ? { unavailable: why, cause } : { unavailable: why };
@@ -295,6 +301,7 @@ function parseRecallReply(text: string): { readonly hits: RankedHit[]; readonly 
     out.push({
       cellId,
       rank,
+      ...(typeof o["score"] === "number" ? { score: o["score"] } : {}),
       ...(o["derived"] === true ? { derived: true as const } : {}),
       ...(typeof supersededBy === "string" ? { supersededBy } : {}),
       ...(typeof retiredBy === "string" ? { retiredBy } : {}),
@@ -308,6 +315,7 @@ function toMemory(h: RankedHit, textMode: boolean): RecalledMemory {
   const base = {
     cellId: h.cellId,
     rank: h.rank,
+    ...(h.score !== undefined ? { score: h.score } : {}),
     ...(h.derived === true ? { derived: true as const } : {}),
     ...(h.supersededBy !== undefined ? { supersededBy: h.supersededBy } : {}),
     ...(h.retiredBy !== undefined ? { retiredBy: h.retiredBy } : {}),
@@ -315,11 +323,13 @@ function toMemory(h: RankedHit, textMode: boolean): RecalledMemory {
   if (h.cellId === "" || h.cellId.length > MAX_ID_CHARS || /\p{C}/u.test(h.cellId)) return { ...base, text: null, textUnavailable: "unsafe-id" };
   if (!textMode || h.served === undefined) return { ...base, text: null, textUnavailable: "no-text-mode" };
   if ("unavailable" in h.served) return { ...base, text: null, textUnavailable: h.served.unavailable, ...(h.served.cause !== undefined ? { textUnavailableCause: h.served.cause } : {}) };
-  const c = capChars(visibleText(h.served.text, true), TEXT_MAX_CHARS);
+  const c = capChars(visibleText(h.served.text, true), TEXT_MAX_CHARS + h.served.more), shown = (passage: string): string => capChars(visibleText(passage, true), TEXT_MAX_CHARS).text;
   return {
     ...base,
     text: c.text,
     ...(c.cut || h.served.truncated ? { truncated: true as const } : {}),
+    ...(h.served.passage !== undefined ? { passage: shown(h.served.passage) } : {}),
+    ...(h.served.others !== undefined && h.served.others.length > 0 ? { others: h.served.others.map(shown) } : {}),
     ...(h.served.partial ? { partial: true as const } : {}),
   };
 }
@@ -367,7 +377,7 @@ export function memoryMarks(m: RecalledMemory): readonly string[] {
   if (m.supersededBy !== undefined) marks.push(`superseded by ${displayId(m.supersededBy)}`);
   if (m.retiredBy !== undefined) marks.push(`retired by ${displayId(m.retiredBy)}`);
   if (m.partial === true) marks.push("label preview, not the full text");
-  if (m.truncated === true) marks.push(`text cut at ${TEXT_MAX_CHARS} characters`);
+  if (m.truncated === true) marks.push(`text cut at ${Math.max(TEXT_MAX_CHARS, [...(m.text ?? "")].length)} characters`);
   return marks;
 }
 
@@ -381,7 +391,8 @@ export function renderRecallText(o: RecallOutcome): string {
   for (const m of o.memories) {
     const marks = memoryMarks(m);
     lines.push(`${m.rank}. ${displayId(m.cellId)}${marks.length > 0 ? `  [${marks.join("; ")}]` : ""}`);
-    lines.push(m.text === null ? `   (no text: ${TEXT_UNAVAILABLE_REASON[m.textUnavailable ?? "unavailable"]}${m.textUnavailableCause !== undefined ? ` (${m.textUnavailableCause})` : ""})` : `   ${JSON.stringify(excerpt(excerptSource(m.text)))}`);
+    lines.push(m.text === null ? `   (no text: ${TEXT_UNAVAILABLE_REASON[m.textUnavailable ?? "unavailable"]}${m.textUnavailableCause !== undefined ? ` (${m.textUnavailableCause})` : ""})` : `   ${JSON.stringify(m.passage !== undefined ? excerpt(m.passage, PASSAGE_MAX_CHARS) : excerpt(excerptSource(m.text)))}`);
+    if (m.text !== null) for (const other of m.others ?? []) lines.push(`   ${JSON.stringify(excerpt(other, PASSAGE_MAX_CHARS))}`);
   }
   return lines.join("\n") + "\n";
 }

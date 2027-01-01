@@ -1,4 +1,4 @@
-import { namesIn } from "../retrieval/words.js";
+import { namesIn, PART, read } from "../retrieval/words.js";
 
 export const flat = (text: string): string => text.replace(/\s+/g, " ").trim();
 
@@ -29,6 +29,8 @@ const LINE_CHARS = 400;
 const LIST_LINES = 500;
 const BROKE = /^\W*[✖✗✘❌×]|^❯ \S+:\d+:\d+$|^X |^not ok\b|\b(?:FAIL(?:ED|URE|ING)?|[Ff]ail(?:ed|ure|ing)|ERROR|error(?:ed)?|[Uu]nhealthy|[Dd]egraded|DOWN|NotReady|Pending|Evicted|OOMKilled)\b|(?:Error|Exception|BackOff|ImagePull)\b|\b(?:Exited|Restarting) \([1-9]/;
 const NOT_BROKE = /\b0 (?:failed|errors?|failures?)\b|^\W*\d+ (?:failing|failed|errors?|failures?|problems?)\b|^(?:raise|throw|except|catch|return|if|\/\/|\/?\*|#(?!\d)|[})])|[;{,.?!]$|[.?!…]\s+\p{Lu}/iu;
+
+const failed = (line: string): boolean => BROKE.test(line) && !NOT_BROKE.test(line) && !PASSED.test(line);
 
 const FOREIGN = /node_modules|(?:site|dist)-packages|\bnode:|<anonymous>|\/usr\/|^(?:import|export|from|#include|using|use|require|source)\b|\brequire\(/;
 const bare = (word: string): string => {
@@ -66,8 +68,8 @@ function withoutImports(lines: readonly string[]): readonly string[] {
 
 export const nameOf = (line: string): string => /^(?:- )?["']?(?:name|title|subject|description)["']?\s*[:=]\s*["']?([^"',{}]+)/i.exec(line)?.[1]?.trim() ?? "";
 const banner = (line: string): string => /^> (@?[\w./-]+)@\d/.exec(line)?.[1] ?? /^[\w.-]+@[\w.-]+:(\S*\/\S+?)[$#%]?(?: |$)/.exec(line)?.[1] ?? "";
-const SERVICE = /(?:^|[{,\s]")(?:service|app|component|container_name|job|project|module)["']?\s*[:=]\s*["']?([\w@./-]*[a-z][\w@./-]*)/;
-const SERVICE_IN_CAPITALS = /^(?:export )?(?:SERVICE|APP|COMPONENT|JOB|PROJECT|MODULE)\s*[:?]?=\s*["']?([\w@./-]*[a-z][\w@./-]*)|^(?:Service|App|Project|Component): ([\w@/]+[-_.][\w@./-]*[a-z][\w@./-]*)$/;
+const SERVICE = /(?:^"?|[{,\s]"|^(?:spring|otel|dd)\.)(?:service|app|component|container_name|job|project|module|(?:service|app|application)[._]name)["']?\s*[:=]\s*["']?([\w@./-]*[a-z][\w@./-]*)/;
+const SERVICE_IN_CAPITALS = /^(?:export )?(?:(?:[A-Z]+_)?(?:SERVICE|APP|PROJECT)_NAME|SERVICE|APP|COMPONENT|JOB|PROJECT|MODULE)\s*[:?]?=\s*["']?([\w@./-]*[a-z][\w@./-]*)|^(?:Service|App|Project|Component): ([\w@/]+[-_.][\w@./-]*[a-z][\w@./-]*)$/;
 const service = (line: string): string => {
   const m = SERVICE.exec(line) ?? SERVICE_IN_CAPITALS.exec(line);
   return m?.[1] ?? m?.[2] ?? "";
@@ -100,15 +102,50 @@ const first = (lines: readonly string[], find: (line: string) => string): string
 
 export function subjectOf(lines: readonly string[], otherwise: "" | "their beginning" = ""): string {
   const all = withoutImports(lines.map((l) => flat(l.slice(0, LINE_CHARS))).filter((l) => l !== "")), broke: string[] = [], rest: string[] = [], passed: string[] = [];
-  for (const l of all) (PASSED.test(l) ? passed : BROKE.test(l) && !NOT_BROKE.test(l) ? broke : rest).push(l);
+  for (const l of all) (PASSED.test(l) ? passed : failed(l) ? broke : rest).push(l);
   const told = [...broke, ...rest, ...passed];
   const file = first(broke, leadingFile) || shared([...broke, ...rest]) || first(told, anyFile) || first(told, folder);
   if (file.split(/[/\\]/).length > 3) return file;
-  const who = first(broke, writerOf) || writer(all) || first(all, banner) || first(told, nameOf) || first(told, service);
+  const above = all.slice(0, all.indexOf(broke[0] ?? "") + 1).reverse();
+  const form = all.some((l) => /^e-?mail\s*:/i.test(l));
+  const who = first(broke, writerOf) || writer(all) || first(above, banner) || first(all, banner) || first(told, (l) => (form && /^name\b/i.test(l) ? "" : nameOf(l))) || first(told, service);
   if (who === "" && file === "") return otherwise === "" ? "" : head(broke.length > 0 ? broke : all);
   if (who !== "" || broke.length === 0) return `${who} ${file}`.trim();
   const line = flat(broke[0]!.replace(CLOCK, " ")).slice(0, 100);
   return line.includes(file) ? line : `${line} ${file}`;
+}
+
+const TOOL = new Set("kubelet kernel systemd dockerd containerd sshd sudo fonts vite vitest jest nodemon webpack esbuild rollup eslint prettier tsc turbo nx lerna gradle maven compose buildkit localhost ci cd lint".split(" "));
+const KEPT_IN = "work|code|src|dev|git|projects?|repos?|source|developer|documents|androidstudioprojects";
+const KEPT = new RegExp(`^(?:${KEPT_IN})$`, "i");
+const NAMED = [
+  /^[\w.-]+@[\w.-]+ ([\w.@~/-]+) [%$#] /, /^➜ +([\w.@-]+)/, /^([\w.@-]+) on (?:[^\x00-\x7f]|\S+ (?:\[\S{1,8}\] )?via )/, /^(?:PS )?[A-Z]:\\((?:[^\\>]+\\)*[\w. -]+)>/, /^[$%#>] cd (\S+)/,
+  /(?:^|[/\\ "'(])(?:packages|services|apps|clients|modules|crates|plugins|sites|functions|charts)[/\\]([\w@.-]+)[/\\]/,
+  new RegExp(String.raw`(?:^|[ "'(])(?:/srv|/var/www|(?:~|/home/[^/ ]+|/Users/[^/ ]+)(?:/(?:${KEPT_IN}))*)/([\w.-]+)/`, "i"), /(?:^|[ "'(])([\w.-]+)\/(?:src|lib|tests?|cmd|internal)\//,
+  /(?:^|\s)--(?:filter|workspace|project)[ =](@?[\w./-]+)/,
+  /^([a-z][a-z\d-]{0,60}?)-[a-f\d]{8,10}-[a-z\d]{5}\s/, /\bpod "?([a-z][a-z\d-]{0,60}?)-[a-f\d]{8,10}\b/, /\b(?:pods?|deploy(?:ments?)?(?:\.apps)?|statefulsets?|cronjobs?|svc)\/([a-z][a-z\d-]{0,60}?)(?:-[a-f\d]{8,10}(?:-[a-z\d]{5})?)?(?![\w-])/, /\bapp(?:\.kubernetes\.io\/name)?=([\w.-]+)/,
+  /^\w{3} +\d+ [\d:]+ \S+ ([a-z][\w@-]*)(?:\[\d+\])?: /i, /(?<![\w@-])([a-z][\w@-]{0,60})\.service\b/,
+  /["']?\bservice\.name["']?\s*[:=]\s*["']?([\w@./-]+)/, /^name: ["']?([\w@./-]+)["']?$/, /^(?:Components?(?:\/s)?|Repository|Service|Application)\s*:\s*(\S+)/i, /^([\w./-]+) [•·] /,
+  /[:/][\w.-]+\/([\w.-]+)\.git\b/, /^(?:To|From) \S*[:/][\w.-]+\/([\w.-]+)$/, /\/\/(?!docs\.|www\.|api\.)([a-z][\w-]*)\.(?!npmjs\.|docker\.|github\.|google|amazonaws)(?:[\w-]+\.)+[a-z]{2,}/,
+  /\bat (?!org\.(?:springframework|apache|hibernate|junit|postgresql|eclipse|jetbrains|slf4j)|com\.(?:fasterxml|google|zaxxer|sun|mysql|intellij)|io\.(?:netty|micrometer|reactivex|grpc|quarkus|ktor))(?:com|org|net|io|dev|de|at|ch)\.\w+\.(\w+)\./,
+  /\bwith module\.([\w-]+)\./, /\bdatabase "([\w-]+)"/, /: target ([\w.-]+): /,
+] as const;
+export function sourcesOf(lines: readonly string[]): ReadonlySet<string> {
+  const named = new Set<string>(), out = new Set<string>();
+  for (const raw of lines.length > LIST_LINES ? [...lines.slice(0, LIST_LINES / 2), ...lines.slice(-LIST_LINES / 2)] : lines) {
+    const line = flat(raw.slice(0, LINE_CHARS));
+    if (line === "" || /node_modules|(?:site|dist)-packages/.test(line)) continue;
+    for (const name of [writerOf(line), banner(line), service(line), ...NAMED.map((kind) => kind.exec(line)?.[1] ?? "")]) named.add(name);
+  }
+  for (const name of named) {
+    for (const part of name.replace(/^(?:~|\/(?:home|Users)\/[^/]+|(?:[A-Z]:\\)?Users\\[^\\]+)(?=[/\\]|$)/, "").split(/[/\\]/).reverse()) {
+      const words = KEPT.test(part) ? [] : read(part).filter((x) => x.tells && !TOOL.has(x.w) && !PART.has(x.w)).map((x) => x.w);
+      if (words.length === 0) continue;
+      out.add(words.join(" "));
+      break;
+    }
+  }
+  return out;
 }
 
 const DECLARED = /\b(?:class|interface|struct|enum|trait|object|module|function|func|fn|type|const) [\p{L}\d_$]+/gu;
@@ -126,14 +163,15 @@ export function wordsBeside(typed: string, lines: readonly string[], subject: st
     for (const name of namesIn(text)) names.set(name, Math.max(names.get(name) ?? 0, weight));
   };
   add(typed.length > 2 * TYPED_CHARS ? `${typed.slice(0, TYPED_CHARS)}\n${typed.slice(-TYPED_CHARS)}` : typed, 1);
-  for (const raw of lines.length > LIST_LINES ? [...lines.slice(0, LIST_LINES / 2), ...lines.slice(-LIST_LINES / 2)] : lines) {
+  const half = LIST_LINES / 2, all = lines.length > LIST_LINES ? [...lines.slice(0, half), ...lines.slice(half, -half).filter((raw) => failed(flat(raw.slice(0, LINE_CHARS)))).slice(0, half), ...lines.slice(-half)] : lines;
+  for (const raw of all) {
     const line = flat(raw.slice(0, LINE_CHARS)), keys: string[] = [];
     const rest = line.replace(KEY, (_, quoted?: string, key?: string) => {
       keys.push(quoted ?? key!);
       return " ";
     });
     if (keys.length > 0) add(keys.join(" ").replace(/[_.-]+|(?<=[a-z])(?=[A-Z])/g, " "), 1);
-    add(rest, BROKE.test(line) && !NOT_BROKE.test(line) && !PASSED.test(line) ? FAILED : 1);
+    add(rest, failed(line) ? FAILED : 1);
   }
   add(subject, SUBJECT);
   return names;

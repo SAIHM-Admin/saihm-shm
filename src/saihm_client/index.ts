@@ -1,12 +1,13 @@
 export type {
   IndexEntry, RecalledBody, RecallOptions, RecallAnswer, ListingPage, SaihmReadPort,
-  SaihmWritePort, SaihmPort, RememberReceipt, ForgetReceipt, ShareScope, ShareRecipient, ShareOptions, ShareReceipt,
+  SaihmWritePort, SaihmPort, StoredText, RememberReceipt, ForgetReceipt, ShareScope, ShareRecipient, ShareOptions, ShareReceipt,
 } from "./types.js";
-export { IgnoredParameterError, NoSaihmIdentityError, SaihmTransportError } from "./types.js";
+export { IgnoredParameterError, NoSaihmIdentityError, PartialAnswerError, SaihmTransportError } from "./types.js";
 export { guardShare, guardContent, guardExpiry, hourEpochNow, expiryEpochHoursFromNow, EPOCH_HOUR_MS, MAX_EXPIRY_HOURS_AHEAD } from "./share_guard.js";
 export { InMemorySaihmPort, type InMemorySaihmPortOptions } from "./in_memory_port.js";
 export { McpSaihmClient, unwrapToolResult, type McpClientConfig, type McpToolCaller, type OwnCellRead } from "./mcp_client.js";
 export { FederatedReadPort } from "./federated_port.js";
+export { storedText } from "../retrieval/inside.js";
 export {
   connectSaihmStdio, STDIO_PROTOCOL_VERSION, STDIO_ACCEPTED_PROTOCOL_VERSIONS, DEFAULT_STDIO_CALL_TIMEOUT_MS, DEFAULT_STDIO_START_TIMEOUT_MS,
   DEFAULT_STDIO_CLOSE_GRACE_MS, DEFAULT_STDIO_MAX_MESSAGE_BYTES,

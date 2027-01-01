@@ -1,5 +1,6 @@
 import { closeSync, openSync, statSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
+import { ON_TOP } from "../inject/parts.js";
 import { DEFAULT_HOST_MAX_BYTES, DEFAULT_HOST_TURN_ITEMS, MAX_HOST_ITEMS, MAX_HOST_MAX_BYTES, MIN_HOST_HEAD_BYTES, NOTE_EXTENSION, NOTE_MAX_BYTES, NOTE_NAME_MAX_BYTES, SAIHM_CELL_ID_LENGTH, promptReplyFraming } from "../host/adapter.js";
 import { socketPathProblem } from "../host/socket_path.js";
 import { PRODUCTION_PROFILE } from "../profile/production.js";
@@ -14,8 +15,8 @@ export function unreadableConfigRemedy(path: string, fact: Extract<PathFact, { k
   return "a folder on the way to it cannot be searched by this account";
 }
 
-export const SAIHM_CLIENT_VERSION = "0.17.0";
-export const FORMER_CLIENT_VERSIONS: readonly string[] = ["0.16.0"];
+export const SAIHM_CLIENT_VERSION = "0.18.0";
+export const FORMER_CLIENT_VERSIONS: readonly string[] = ["0.16.0", "0.17.0"];
 export const SAIHM_CLIENT_PACKAGE = "@saihm/mcp-server-pro";
 
 export interface SaihmClientSpec {
@@ -31,6 +32,7 @@ export interface ShmConfig {
   readonly claudeConfigDir: string;
   readonly guidance?: boolean;
   readonly prompt?: PromptSettings;
+  readonly autostart?: boolean;
   readonly saihm: SaihmClientSpec;
 }
 
@@ -45,6 +47,7 @@ export interface PromptInEffect {
   readonly enabled: boolean;
   readonly maxItems: number;
   readonly maxBytes: number;
+  readonly moreBytes: number;
   readonly relevanceFloor: number;
 }
 
@@ -53,13 +56,14 @@ export function promptSettingsInEffect(p: PromptSettings | undefined): PromptInE
     enabled: p?.enabled !== false,
     maxItems: p?.maxItems ?? DEFAULT_HOST_TURN_ITEMS,
     maxBytes: p?.maxBytes ?? DEFAULT_HOST_MAX_BYTES,
+    moreBytes: p?.maxBytes === undefined ? ON_TOP : 0,
     relevanceFloor: p?.relevanceFloor ?? PRODUCTION_PROFILE.relevanceFloor,
   };
 }
 
 export function describePromptInEffect(e: PromptInEffect): string {
   if (!e.enabled) return "off";
-  return `on: at most ${e.maxItems} ${e.maxItems === 1 ? "memory" : "memories"} and ${e.maxBytes} bytes per prompt, relevance floor ${e.relevanceFloor}`;
+  return `on: at most ${e.maxItems} ${e.maxItems === 1 ? "memory" : "memories"} and ${e.maxBytes} bytes per prompt${e.moreBytes > 0 ? ` (${e.maxBytes + e.moreBytes} with headings and other entries of a long note)` : ""}, relevance floor ${e.relevanceFloor}`;
 }
 
 export function promptRoomNote(e: PromptInEffect, notes?: string | null): string | undefined {
@@ -113,7 +117,7 @@ export function clientVersionOf(spec: SaihmClientSpec): string | undefined {
   return isClientVersion(v) ? v : undefined;
 }
 
-const KEYS = ["version", "socket", "notes", "projects", "claudeConfigDir", "guidance", "prompt", "saihm"] as const;
+const KEYS = ["version", "socket", "notes", "projects", "claudeConfigDir", "guidance", "prompt", "autostart", "saihm"] as const;
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export function configProblem(value: unknown): string | undefined {
@@ -134,6 +138,7 @@ export function configProblem(value: unknown): string | undefined {
   const cd = value["claudeConfigDir"];
   if (typeof cd !== "string" || !isAbsolute(cd)) return '"claudeConfigDir" must be an absolute path';
   if ("guidance" in value && typeof value["guidance"] !== "boolean") return '"guidance" must be true or false';
+  if ("autostart" in value && typeof value["autostart"] !== "boolean") return '"autostart" must be true or false';
   if ("prompt" in value) {
     const pp = promptSettingsProblem(value["prompt"]);
     if (pp !== undefined) return pp;
@@ -177,6 +182,7 @@ export function renderConfig(c: ShmConfig): string {
     claudeConfigDir: c.claudeConfigDir,
     guidance: c.guidance === true,
     ...(prompt !== undefined ? { prompt } : {}),
+    ...(c.autostart === false ? { autostart: false } : {}),
     saihm: { command: c.saihm.command, args: [...c.saihm.args] },
   };
   const problem = configProblem(ordered);
@@ -193,6 +199,7 @@ export interface ConfigUpdate {
   readonly notes?: string;
   readonly guidance: boolean;
   readonly prompt?: PromptSettings;
+  readonly autostart?: boolean;
 }
 
 export interface PromptSettingsChange {
@@ -215,11 +222,16 @@ export function resolvePromptSettings(recorded: PromptSettings | undefined, chan
 export function mergeConfig(existing: ShmConfig | undefined, u: ConfigUpdate): ShmConfig {
   const projects = existing === undefined ? [u.project] : existing.projects.includes(u.project) ? [...existing.projects] : [...existing.projects, u.project];
   const prompt = orderedPrompt(u.prompt) as PromptSettings | undefined;
-  return { version: u.version, socket: u.socket, notes: u.notes ?? existing?.notes ?? null, projects, claudeConfigDir: u.claudeConfigDir, guidance: u.guidance, ...(prompt !== undefined ? { prompt } : {}), saihm: saihmClientSpec(u.saihmVersion) };
+  return { version: u.version, socket: u.socket, notes: u.notes ?? existing?.notes ?? null, projects, claudeConfigDir: u.claudeConfigDir, guidance: u.guidance, ...(prompt !== undefined ? { prompt } : {}), ...(u.autostart === false ? { autostart: false } : {}), saihm: saihmClientSpec(u.saihmVersion) };
 }
 
 export function sameConfig(a: ShmConfig, b: ShmConfig): boolean {
   return renderConfig(a) === renderConfig(b);
+}
+
+export function worksAlike(a: ShmConfig, b: ShmConfig): boolean {
+  const { autostart: _, ...read } = a;
+  return sameConfig({ ...read, version: b.version, projects: b.projects, ...(b.autostart !== undefined ? { autostart: b.autostart } : {}) }, b);
 }
 
 export type ReadConfig =

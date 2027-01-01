@@ -34,6 +34,7 @@ async function main(): Promise<void> {
     ...(values["timeout-ms"] !== undefined ? { timeoutMs: Number(values["timeout-ms"]) } : {}),
     ...(values.path !== undefined ? { path: values.path } : {}),
     ...(values["say-when-down"] === true ? { whenDown: async () => (await import("./down_notice.js")).downNotice(values.socket) } : {}),
+    start: async (fresh) => (await import("./start_service.js")).startAndSay(values.socket, fresh),
   });
   process.stdin.destroy();
 }

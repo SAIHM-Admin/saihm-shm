@@ -8,6 +8,7 @@ export {
   type RecallRequest,
   RECALL_TEXT_MAX_K,
   RECALL_TEXT_MAX_CHARS,
+  RECALL_TEXT_ON_TOP,
   type RecallHit,
   type RecallResponse,
   type PreactRequest,

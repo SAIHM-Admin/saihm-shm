@@ -302,7 +302,7 @@ export function assembleComplianceReport(all: readonly AuditEvent[], opts: Compl
   if (reconUnpersisted > 0) notes.push(`${reconUnpersisted} write(s) of the withheld set failed (after a run, a release or an erasure): those doubts are per process until a write succeeds`);
   if (reconDurable === false && reconUnpersisted === 0 && reconWithheld.length > 0) notes.push(`the withheld set is per process (no durable store wired): a restart releases every doubt — wire the default file store to keep them`);
   if (reconLost > 0) notes.push(`${reconLost} open(s) could not load the persisted withheld set: every doubt held before such an open is LOST (the unreadable file was quarantined beside the store; the trail names it); rows no longer named as candidates cannot be re-raised by evidence — \`durable\` speaks only of what was written since`);
-  if (reconUnverifiable > 0) notes.push(`${reconUnverifiable} reconciliation candidate(s) UNVERIFIABLE (not listed, capped or failed probe, or no probe): unchanged, still served`);
+  if (reconUnverifiable > 0) notes.push(`${reconUnverifiable} reconciliation candidate(s) UNVERIFIABLE (not listed, a probe that was capped, failed or looked at a part of the memories only, or no probe): unchanged, still served`);
   for (const n of opts.notes ?? []) notes.push(n);
 
   return {

@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, unlinkSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readlinkSync, readSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
@@ -23,10 +23,12 @@ import { connectSaihmStdio, type SaihmStdioOptions } from "../saihm_client/stdio
 import { NoSaihmIdentityError } from "../saihm_client/types.js";
 import { ServiceHandlers, type ServiceHealth, type ServiceOptions } from "../service/handlers.js";
 import { serveHttp, type HostHookHandler, type HttpService } from "../service/http.js";
+import { FOR_A_SESSION, SETTLED_MS, STOPPED, lift, noTry, stoppedByHand } from "../host/start_service.js";
 import { ResidentSession } from "../service/resident.js";
 import { openMemorySession, type MemorySession } from "../session/memory_session.js";
 import { EncryptedIndexStore } from "../store/encrypted_store.js";
-import { CONFIG_RESET, describePromptInEffect, projectsNow, promptRoomNote, promptSettingsInEffect, readConfigFile, type PromptInEffect, type ShmConfig } from "./config.js";
+import { StoreLockedError } from "../store/writer_lock.js";
+import { CONFIG_RESET, describePromptInEffect, projectsNow, promptRoomNote, promptSettingsInEffect, readConfigFile, worksAlike, type PromptInEffect, type ShmConfig } from "./config.js";
 import {
   START_FREE, STORE_KEY_BYTES, claudeConfigDirProblem, claudeFolderProblem, claudeFolderUnresolved, claudeProjectDir, claudeProjectDirs, homePaths, nodeVersionProblem, packageRoot, packageVersion, pathFact, printable, printableLine, shellWord, shmHome, storeKeyProblem,
 } from "./home.js";
@@ -67,6 +69,9 @@ export interface StartServiceOptions {
   readonly hook?: HostHookHandler;
   readonly hookFor?: (resident: ResidentSession) => HostHookHandler;
   readonly hookInputs?: () => HookInputRecord;
+  readonly onUse?: (health: boolean) => void;
+  readonly onStopAsked?: (again: boolean) => void;
+  readonly itself?: boolean;
   readonly freshness?: () => string | number;
   readonly warm?: (resident: ResidentSession) => Promise<unknown>;
   readonly onWarm?: (event: WarmEvent) => void;
@@ -142,17 +147,20 @@ export interface HookInputRecord {
   readonly inputs: number;
   readonly byOutcome: Readonly<Record<string, Readonly<Record<string, number>>>>;
   readonly last?: { readonly at: string; readonly eventName: string; readonly outcome: string; readonly reason?: string };
+  readonly unlooked?: number;
 }
 
 export class HookInputTally {
   private inputs = 0;
   private readonly by = new Map<string, Map<string, number>>();
   private last: HookInputRecord["last"];
+  private unlooked = 0;
 
   constructor(private readonly now: () => number = Date.now) {}
 
-  add(r: Pick<HostTurnRecord, "eventName" | "outcome" | "reason"> | HostIgnoredInput): void {
+  add(r: Pick<HostTurnRecord, "eventName" | "outcome" | "reason" | "unlooked"> | HostIgnoredInput): void {
     this.inputs += 1;
+    if ("unlooked" in r && r.unlooked === true) this.unlooked += 1;
     const reason = r.reason ?? "-";
     const per = this.by.get(r.outcome) ?? new Map<string, number>();
     per.set(reason, (per.get(reason) ?? 0) + 1);
@@ -162,11 +170,11 @@ export class HookInputTally {
 
   snapshot(): HookInputRecord {
     const byOutcome = Object.fromEntries([...this.by].map(([o, per]) => [o, Object.fromEntries(per)]));
-    return { inputs: this.inputs, byOutcome, ...(this.last !== undefined ? { last: this.last } : {}) };
+    return { inputs: this.inputs, byOutcome, ...(this.last !== undefined ? { last: this.last } : {}), ...(this.unlooked > 0 ? { unlooked: this.unlooked } : {}) };
   }
 }
 
-export type TieredHealth = ServiceHealth & { readonly tier: string; readonly version: string; readonly hookInputs?: HookInputRecord };
+export type TieredHealth = ServiceHealth & { readonly tier: string; readonly version: string; readonly itself?: true; readonly hookInputs?: HookInputRecord };
 
 export interface RunningService {
   readonly socketPath: string;
@@ -183,12 +191,13 @@ class TierReportingHandlers extends ServiceHandlers {
     opts: ServiceOptions,
     private readonly tier: string,
     private readonly hookInputs?: () => HookInputRecord,
+    private readonly itself = false,
   ) {
     super(resident, opts);
   }
 
   override health(): TieredHealth {
-    return { ...super.health(), tier: this.tier, version: this.version, ...(this.hookInputs !== undefined ? { hookInputs: this.hookInputs() } : {}) };
+    return { ...super.health(), tier: this.tier, version: this.version, ...(this.itself ? { itself: true as const } : {}), ...(this.hookInputs !== undefined ? { hookInputs: this.hookInputs() } : {}) };
   }
 }
 
@@ -233,8 +242,9 @@ export async function startService(conn: SaihmConnection, opts: StartServiceOpti
     if (opts.signal?.aborted === true) throw new StartAbortedError();
     if (opts.warm !== undefined) await warmUp(opts.warm, r, opts);
     const hook = opts.hookFor !== undefined ? opts.hookFor(r) : opts.hook;
-    const handlers = new TierReportingHandlers(r, opts.service ?? {}, entitlement.tier, opts.hookInputs);
-    const http = await serveHttp(handlers, { socketPath: opts.socketPath, ...(hook !== undefined ? { hook } : {}) });
+    const handlers = new TierReportingHandlers(r, opts.service ?? {}, entitlement.tier, opts.hookInputs, opts.itself);
+    const http = await serveHttp(handlers, { socketPath: opts.socketPath, ...(hook !== undefined ? { hook } : {}), ...(opts.onStopAsked !== undefined ? { stop: opts.onStopAsked } : {}) });
+    http.server.on("request", (req) => opts.onUse?.(req.url === "/health"));
     const endConnections = (): void => http.endConnections();
     const grace = graceOf(opts.stopGraceMs);
     const endAfterGrace = async (ms: number): Promise<void> => {
@@ -555,14 +565,16 @@ export function serveWiring(w: ServeWiringInput): ServeWiring {
               { rebuildWaitMs: HOOK_REBUILD_WAIT_MS },
             ),
           wholeMemory: (cellId) => `read ${join(notes, port.fileOf(cellId) ?? `${cellId}.md`)}`,
-          turn: { enabled: prompt.enabled, maxItems: prompt.maxItems, maxBytes: prompt.maxBytes },
+          turn: { enabled: prompt.enabled, maxItems: prompt.maxItems, maxBytes: prompt.maxBytes, moreBytes: prompt.moreBytes },
           action: guidance ? { maxItems: GUIDANCE_MAX_ITEMS, scope: guidanceScope(port) } : { enabled: false },
           onTurn: (r) => hookTally.add(r),
           onIgnored: (r) => hookTally.add(r),
         }),
         sessionStart: {
-          handle: async () => {
+          handle: async (payload) => {
             hookTally.add({ eventName: "SessionStart", outcome: "ignored", reason: "session-start" });
+            const source = (payload as { readonly source?: unknown } | null | undefined)?.source;
+            if (source !== "clear" && source !== "compact") lift(w.home);
             return undefined;
           },
         },
@@ -713,6 +725,7 @@ export interface ServeEnv {
   readonly xdgCacheHome?: string | undefined;
   readonly claudeConfigDir?: string | undefined;
   readonly uid?: number | undefined;
+  readonly forASession?: boolean;
 }
 
 export interface ServeDeps {
@@ -722,6 +735,9 @@ export interface ServeDeps {
   readonly hookFor?: (resident: ResidentSession) => HostHookHandler;
   readonly env?: ServeEnv;
   readonly until?: () => Promise<void>;
+  readonly settledMs?: number;
+  readonly idleMs?: number;
+  readonly lookMs?: number;
   readonly signals?: SignalSource;
   readonly embedder?: Embedder;
   readonly reranker?: Reranker;
@@ -746,9 +762,36 @@ export function processServeEnv(vars: Readonly<Record<string, string | undefined
     xdgCacheHome: vars["XDG_CACHE_HOME"],
     claudeConfigDir: vars["CLAUDE_CONFIG_DIR"],
     uid: typeof process.getuid === "function" ? process.getuid() : undefined,
+    forASession: vars[FOR_A_SESSION] === "1",
   };
 }
 
+const SLOW_START_MS = 15 * 60_000;
+const LETS_GO_MS = 15_000;
+const EARLY_LOOK_MS = 1_000;
+const LOOK_MS = 60_000;
+const fileOf = (path: string): string | undefined => {
+  try {
+    const is = statSync(path, { throwIfNoEntry: false });
+    return is && `${is.dev} ${is.ino} ${is.mtimeMs}`;
+  } catch {
+    return undefined;
+  }
+};
+const hooksRun = (home: string): string | undefined => {
+  try {
+    return basename(readlinkSync(join(home, "app", "current")));
+  } catch {
+    return undefined;
+  }
+};
+const markOf = (home: string): number | undefined => {
+  try {
+    return statSync(join(home, STOPPED), { throwIfNoEntry: false })?.mtimeMs;
+  } catch {
+    return undefined;
+  }
+};
 const STOP_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
 
 export const STOP_REPEAT_MS = 1000;
@@ -811,8 +854,9 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
     io.out(SERVE_USAGE);
     return 0;
   }
-  if (argv.length > 0) {
-    io.err("shm serve: takes no arguments");
+  const idleHours = argv.length === 2 && argv[0] === "--ends-when-idle" && /^[1-9]\d{0,2}$/.test(argv[1]!) ? Number(argv[1]) : undefined;
+  if (argv.length > 0 && idleHours === undefined) {
+    io.err("shm serve: takes no arguments but --ends-when-idle <hours>, a whole number from 1 to 999");
     io.err(SERVE_USAGE);
     return 2;
   }
@@ -827,7 +871,7 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
     io.err(`shm serve: ${claudeProblem}; nothing was started`);
     return 1;
   }
-  const paths = homePaths(shmHome(env));
+  const paths = homePaths(shmHome(env)), markBefore = env.forASession === true ? undefined : markOf(paths.home);
   let socketPath: string;
   let connect: (o?: ConnectOptions) => Promise<SaihmConnection>;
   let clientCommand: string | undefined;
@@ -838,6 +882,19 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
   let service: ServiceOptions | undefined;
   let hookFor = deps.hookFor;
   let hookInputs: (() => HookInputRecord) | undefined;
+  let replaces = false;
+  const isTaken = async (at: string): Promise<boolean> => {
+    const there = await probeService(at, 1000);
+    if (!there.answering) return false;
+    if (there.itself === true && idleHours === undefined) {
+      replaces = true;
+      return false;
+    }
+    io.err(`shm serve: a service already answers on ${shown(at)}; stop it first; nothing was started`);
+    return true;
+  };
+  let healthAsked = 0, usedAt = performance.now();
+  const read = readConfigFile(paths.config, env.uid);
   if (deps.connect !== undefined || deps.openSession !== undefined) {
     if (deps.connect === undefined || deps.openSession === undefined) {
       io.err("shm serve: a SAIHM connection and a session opener go together; only one was given; nothing was started");
@@ -846,12 +903,8 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
     socketPath = paths.socket;
     connect = deps.connect;
     openSession = deps.openSession;
-    if ((await probeService(socketPath, 1000)).answering) {
-      io.err(`shm serve: a service already answers on ${shown(socketPath)}; stop it first; nothing was started`);
-      return 1;
-    }
+    if (await isTaken(socketPath)) return 1;
   } else {
-    const read = readConfigFile(paths.config, env.uid);
     if (read.state === "absent") {
       io.err(SERVE_NOT_CONFIGURED);
       return 1;
@@ -876,10 +929,7 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
       return 1;
     }
     socketPath = config.socket;
-    if ((await probeService(socketPath, 1000)).answering) {
-      io.err(`shm serve: a service already answers on ${shown(socketPath)}; stop it first; nothing was started`);
-      return 1;
-    }
+    if (await isTaken(socketPath)) return 1;
     const key = readStoreKey(paths.key, env.uid);
     if ("problem" in key) {
       io.err(`shm serve: ${key.problem}; run shm setup; nothing was started`);
@@ -894,7 +944,7 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
       ...(deps.embedder !== undefined ? { embedder: deps.embedder } : {}),
       ...(deps.reranker !== undefined ? { reranker: deps.reranker } : {}),
       ...(deps.saihmEnv !== undefined ? { saihmEnv: deps.saihmEnv } : {}),
-      ...(deps.saihmTimeouts !== undefined ? { saihmTimeouts: deps.saihmTimeouts } : {}),
+      ...(deps.saihmTimeouts !== undefined ? { saihmTimeouts: deps.saihmTimeouts } : idleHours !== undefined ? { saihmTimeouts: { startTimeoutMs: SLOW_START_MS } } : {}),
     });
     key.key.fill(0);
     connect = wiring.connect;
@@ -930,6 +980,14 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
   let firstStopAt = 0;
   let forcedAt: number | undefined;
   let stoppedBy = "a signal";
+  let up = false;
+  const byHand = (): void => {
+    try {
+      stoppedByHand(paths.home);
+    } catch {
+    }
+  };
+  const heardOf = STOP_SIGNALS.map((s) => [s, (): void => onSignal(s)] as const);
   let stopping = `the stop by ${stoppedBy}`;
   let finished = false;
   let forceKill: (() => void) | undefined;
@@ -955,12 +1013,13 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
     if (released) return;
     released = true;
     if (giveBack !== undefined) clearTimeout(giveBack);
-    for (const s of STOP_SIGNALS) source.off(s, onSignal);
+    for (const [s, heard] of heardOf) source.off(s, heard);
   };
-  function onSignal(): void {
+  function onSignal(signal?: NodeJS.Signals): void {
     signals += 1;
     const at = performance.now();
     if (signals === 1) {
+      if (up && (signal === "SIGINT" || signal === "SIGTERM")) byHand();
       firstStopAt = at;
       abort.abort();
       stopNow();
@@ -979,7 +1038,7 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
     giveBack = setTimeout(release, STOP_REPEAT_MS);
     giveBack.unref();
   }
-  for (const s of STOP_SIGNALS) source.on(s, onSignal);
+  for (const [s, heard] of heardOf) source.on(s, heard);
   void deps.outputGone?.then((loss) => {
     if (finished || signals > 0) return;
     const which = loss.stream === "stdout" ? "standard output" : "standard error";
@@ -988,6 +1047,21 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
     onSignal();
   });
   try {
+    const early = setInterval(() => {
+      const mark = markOf(paths.home);
+      if (signals > 0 || mark === undefined || mark === markBefore) return;
+      stoppedBy = "shm stop";
+      noTry(paths.home);
+      onSignal();
+      build.abort();
+    }, EARLY_LOOK_MS).unref();
+    const takePlace = async (): Promise<boolean> => {
+      if (!replaces) return false;
+      replaces = false;
+      io.out("shm serve: a session or a prompt had started SHM's service; that one ends, and this one takes its place");
+      if ((await (await import("./stop.js")).endService(socketPath, true)) === "runs on") throw new Error("the service that a session or a prompt had started was asked to end and still answers");
+      return true;
+    };
     const stoppedBeforeStart = (): number => {
       io.out(`shm serve: stopped by ${stoppedBy} before the service started; nothing is running`);
       return 0;
@@ -1019,7 +1093,17 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
     try {
       svc = await startService(opened, {
         socketPath,
-        openSession,
+        openSession: async (conn, o) => {
+          const until = performance.now() + ((await takePlace()) || idleHours !== undefined ? LETS_GO_MS : 0);
+          for (;;) {
+            try {
+              return await openSession(conn, o);
+            } catch (err) {
+              if (!(err instanceof StoreLockedError && err.why !== "foreign-host") || abort.signal.aborted || performance.now() > until) throw err;
+              await new Promise((r) => setTimeout(r, 100));
+            }
+          }
+        },
         signal: abort.signal,
         buildSignal: build.signal,
         stopGraceMs: graceOf(deps.stopGraceMs) ?? STOP_CONNECTIONS_GRACE_MS,
@@ -1037,6 +1121,15 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
         ...(service !== undefined ? { service } : {}),
         ...(hookFor !== undefined ? { hookFor } : deps.hook !== undefined ? { hook: deps.hook } : {}),
         ...(hookInputs !== undefined ? { hookInputs } : {}),
+        onUse: (health) => void (health ? healthAsked++ : (usedAt = performance.now())),
+        itself: idleHours !== undefined,
+        onStopAsked: (again) => {
+          if (!again) byHand();
+          if (signals > 0) return;
+          if (again) noTry(paths.home), lift(paths.home);
+          stoppedBy = again ? "shm setup, or one that takes its place" : "shm stop";
+          onSignal();
+        },
       });
     } catch (e) {
       if (signals > 0) return stoppedBeforeStart();
@@ -1068,7 +1161,29 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
       await svc.close().catch(() => undefined);
       return stoppedBeforeStart();
     }
+    clearInterval(early);
+    const overtaken = (starting: boolean): string | undefined => {
+      if (idleHours === undefined) return undefined;
+      const set = readConfigFile(paths.config, env.uid), its = set.state === "ok" ? set.config : undefined, own = packageVersion(packageRoot()), other = hooksRun(paths.home) ?? its?.version;
+      return starting && its?.autostart === false ? "shm setup --no-autostart came while this one started; it ends, and shm serve starts it"
+        : other !== undefined && other !== own ? `SHM ${shown(other)} was set up; this one, ${own}, ends, and the next session or prompt starts that one`
+        : its !== undefined && read.state === "ok" && !worksAlike(read.config, its) ? "the notes folder or a setting was changed; this one ends, and the next session or prompt starts one with the change"
+        : undefined;
+    };
+    const mark = markOf(paths.home), instead = mark !== undefined && mark !== markBefore ? "stopped by shm stop before the service started; nothing is running" : overtaken(true);
+    if (instead !== undefined) {
+      stopping = "the stop during the start";
+      noTry(paths.home);
+      await svc.close().catch(() => undefined);
+      io.out(`shm serve: ${instead}`);
+      return 0;
+    }
+    if (mark !== undefined) lift(paths.home);
+    if (idleHours === undefined) noTry(paths.home);
+    else setTimeout(() => (signals === 0 ? noTry(paths.home) : undefined), deps.settledMs ?? SETTLED_MS).unref();
+    up = true;
     io.out(`shm serve: serving on ${shown(socketPath)} (account tier ${shown(svc.tier)})`);
+    if (idleHours !== undefined) io.out(`shm serve: started for a session; it ends by itself after ${idleHours} hours without a prompt or a recall`);
     if (transcripts !== undefined) {
       if (transcripts.notes !== null) io.out(notesStartLine(transcripts.notes));
       const present = transcripts.dirs.filter((d) => pathFact(d, { follow: true }).kind === "dir").length;
@@ -1078,8 +1193,30 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
     }
     const ended = opened.exited?.then((x) => (x.expected ? NEVER : x)) ?? NEVER;
     const until = deps.until !== undefined ? deps.until().then(() => "until" as const) : NEVER;
-    const why = await Promise.race([stopRequested.then(() => "signal" as const), until, ended]);
-    stopping = why === "signal" ? `the stop by ${stoppedBy}` : why === "until" ? "the stop its caller asked for" : "the stop after the SAIHM client ended";
+    const idleMs = deps.idleMs ?? (idleHours === undefined ? undefined : idleHours * 3_600_000), ownSocket = fileOf(socketPath);
+    const isReached = async (): Promise<boolean> => {
+      if (fileOf(socketPath) === ownSocket) return true;
+      const before = healthAsked;
+      await probeService(socketPath, 1000);
+      return healthAsked > before;
+    };
+    let because: string | undefined;
+    const looked = async (): Promise<"unwanted" | "lost" | "idle" | undefined> => {
+      const since = markOf(paths.home);
+      because = since !== undefined && since !== mark ? "shm stop was run while this one was too busy to answer; it ends" : overtaken(false);
+      if (because !== undefined) return "unwanted";
+      if (idleMs === undefined) return undefined;
+      return !(await isReached()) ? "lost" : performance.now() - usedAt >= idleMs ? "idle" : undefined;
+    };
+    const itself = new Promise<"unwanted" | "lost" | "idle">((done) => void setInterval(() => void looked().then((why) => (why !== undefined ? done(why) : undefined)), deps.lookMs ?? Math.min(idleMs ?? LOOK_MS, LOOK_MS)).unref());
+    const why = await Promise.race([stopRequested.then(() => "signal" as const), until, ended, itself]);
+    if (why === "unwanted") {
+      noTry(paths.home);
+      io.out(`shm serve: ${because}`);
+    }
+    if (why === "lost") io.out("shm serve: its socket is gone, with SHM's home or for another service, so nobody can reach it; ending");
+    if (why === "idle") io.out("shm serve: nobody has asked for a long time; ending. The next prompt or session starts it again");
+    stopping = why === "signal" ? `the stop by ${stoppedBy}` : why === "idle" ? "the end after a long time without a prompt" : why === "lost" ? "the end without its socket" : why === "unwanted" ? "the end of a service that isn't wanted any more" : why === "until" ? "the stop its caller asked for" : "the stop after the SAIHM client ended";
     try {
       await svc.close();
     } catch (e) {

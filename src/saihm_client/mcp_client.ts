@@ -2,7 +2,7 @@ import type {
   ForgetReceipt, IndexEntry, ListingPage, OwnCellRead, RecallAnswer, RecalledBody, RecallOptions, RememberReceipt, SaihmPort, ShareOptions, ShareReceipt,
   ShareRecipient, ShareScope,
 } from "./types.js";
-import { IgnoredParameterError, NoSaihmIdentityError, SaihmTransportError } from "./types.js";
+import { IgnoredParameterError, NoSaihmIdentityError, PartialAnswerError, SaihmTransportError } from "./types.js";
 import { guardContent, guardShare } from "./share_guard.js";
 
 export type McpToolCaller = (toolName: string, args: Readonly<Record<string, unknown>>, opts?: { readonly signal?: AbortSignal }) => Promise<unknown>;
@@ -29,6 +29,20 @@ function servedByOf(r: Record<string, unknown>): { servedBy?: string } {
 
 const asOfOf = (r: Record<string, unknown>): { asOf?: string } => (typeof r["asOf"] === "string" && ISO_UTC.test(r["asOf"]) ? { asOf: r["asOf"] } : {});
 
+const WORD = /^[A-Za-z][A-Za-z0-9_-]{0,63}$/;
+const countOf = <K extends string>(r: Record<string, unknown>, name: K): { [P in K]?: number } => (Number.isSafeInteger(r[name]) && (r[name] as number) >= 0 ? { [name]: r[name] } as { [P in K]?: number } : {});
+
+function lookedOf(r: Record<string, unknown>): Pick<RecallAnswer, "complete" | "missing" | "reason" | "needNewer"> {
+  const complete = r["mode"] === FIRST_LINES ? false : r["complete"];
+  return {
+    ...(typeof complete === "boolean" ? { complete } : {}),
+    ...countOf(r, "missing"),
+    ...(typeof r["reason"] === "string" && WORD.test(r["reason"]) ? { reason: r["reason"] } : {}),
+    ...countOf(r, "needNewer"),
+  };
+}
+const FIRST_LINES = "first-lines";
+
 export type { OwnCellRead } from "./types.js";
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
@@ -47,10 +61,14 @@ const NO_IDENTITY_OPENINGS: readonly string[] = ["No SAIHM memory yet on this de
 
 const NO_IDENTITY_TEXT_MAX = 10_000;
 
+function errorCode(structured: unknown): string | undefined {
+  const error = isPlainObject(structured) ? structured["error"] : undefined, code = isPlainObject(error) ? error["code"] : undefined;
+  return typeof code === "string" && WORD.test(code) && code !== "unknown" ? code : undefined;
+}
+
 function noIdentityText(text: string, structured: unknown): string | undefined {
   const t = cleaned(text);
-  const error = isPlainObject(structured) ? structured["error"] : undefined;
-  if (!(isPlainObject(error) && error["code"] === NO_IDENTITY_CODE) && !NO_IDENTITY_OPENINGS.some((o) => t.startsWith(o))) return undefined;
+  if (errorCode(structured) !== NO_IDENTITY_CODE && !NO_IDENTITY_OPENINGS.some((o) => t.startsWith(o))) return undefined;
   return t.length > NO_IDENTITY_TEXT_MAX ? `${t.slice(0, NO_IDENTITY_TEXT_MAX)}\u2026` : t;
 }
 
@@ -61,7 +79,7 @@ export function unwrapToolResult(raw: unknown, opts: { readonly requireObject?: 
     const text = texts[0] ?? "(no text)";
     const noIdentity = noIdentityText(text, raw["structuredContent"]);
     if (noIdentity !== undefined) throw new NoSaihmIdentityError(noIdentity);
-    throw new SaihmTransportError(`the tool reported an error: ${excerpt(text)}`);
+    throw new SaihmTransportError(`the tool reported an error: ${excerpt(text)}`, undefined, errorCode(raw["structuredContent"]));
   }
   if (isPlainObject(raw["structuredContent"])) return raw["structuredContent"];
   const first = texts[0];
@@ -81,6 +99,7 @@ export function unwrapToolResult(raw: unknown, opts: { readonly requireObject?: 
 export class McpSaihmClient implements SaihmPort {
   readonly tenantId: string;
   private readonly cfg: McpClientConfig;
+  private readsById = false;
 
   constructor(cfg: McpClientConfig) {
     this.cfg = cfg;
@@ -118,7 +137,20 @@ export class McpSaihmClient implements SaihmPort {
   }
 
   async recallByQuery(query: string, opts?: RecallOptions): Promise<RecalledBody[]> {
-    return (await this.recallByQueryWithMeta(query, opts)).bodies;
+    const { bodies, complete, missing, reason } = await this.recallByQueryWithMeta(query, opts);
+    if (complete === false && bodies.length === 0) {
+      throw new PartialAnswerError(`recallByQuery: SAIHM found nothing in the memories it looked at, and did not look at ${missing ?? "some"} more${reason !== undefined ? ` (${reason})` : ""}: what is missing is not known`);
+    }
+    return bodies;
+  }
+
+  async recallOf(cellId: string, query: string, opts?: RecallOptions): Promise<RecalledBody[]> {
+    if (!this.readsById) {
+      const { bodies } = await this.recallByQueryWithMeta(query, opts);
+      if (!this.readsById || bodies.some((b) => b.cellId === cellId)) return bodies;
+    }
+    const { found } = await this.recallOwn(cellId);
+    return found === null ? [] : [{ ...found, epoch: 0, tier: "saihm" }];
   }
 
   async recallByQueryWithMeta(query: string, _opts?: RecallOptions): Promise<RecallAnswer> {
@@ -133,7 +165,9 @@ export class McpSaihmClient implements SaihmPort {
       throw new SaihmTransportError(`recallByQuery: saihm_recall failed for ${JSON.stringify(q)}`, e);
     }
     const rec = asRecord(raw);
-    const mem = rec["memories"];
+    const looked = lookedOf(rec);
+    if (looked.complete !== undefined) this.readsById = true;
+    const mem = rec["mode"] === FIRST_LINES ? [] : rec["memories"];
     if (!Array.isArray(mem)) throw new SaihmTransportError("recallByQuery: saihm_recall result carries no `memories` array — fail-closed");
     const out: RecalledBody[] = [];
     for (const m of mem) {
@@ -147,7 +181,7 @@ export class McpSaihmClient implements SaihmPort {
         ...(typeof commitment === "string" && HEX64.test(commitment) ? { commitment } : {}),
       });
     }
-    return { bodies: out, ...servedByOf(rec), ...asOfOf(rec) };
+    return { bodies: out, ...looked, ...servedByOf(rec), ...asOfOf(rec) };
   }
 
   async recallOwn(cellId: string): Promise<{ readonly found: OwnCellRead | null; readonly servedBy?: string; readonly asOf?: string }> {
@@ -215,7 +249,7 @@ export class McpSaihmClient implements SaihmPort {
       if (typeof commitment !== "string" || !HEX64.test(commitment)) throw new SaihmTransportError("listVersionsPage: a listed cell has no 64-hex commitment — fail-closed");
       out.push({ cellId: id, seq, commitment });
     }
-    return { cells: out, next: next as string | null, ...asOfOf(rec), ...servedByOf(rec) };
+    return { cells: out, next: next as string | null, ...asOfOf(rec), ...servedByOf(rec), ...countOf(rec, "needNewer") };
   }
 
   async readShared(

@@ -11,6 +11,7 @@ export const USAGE = [
   "  setup    create SHM's home, store key and config, and add SHM's Claude Code hook entries to a project",
   "  status   show the Node version, SHM's home, whether the store key is present, and whether the service answers",
   "  serve    run the resident service on the unix socket in SHM's home",
+  "  stop     end the service, also one that a session or a prompt started",
   "  hook     the hook client a coding host runs (reads the hook input on stdin)",
   "  recall   recall by meaning, from the local service",
   "  mcp      an MCP stdio server with one tool: recall by meaning",
@@ -113,6 +114,8 @@ export async function main(argv: readonly string[], io: CliIo = processIo()): Pr
       return (await import("./status.js")).runStatus(rest, io);
     case "serve":
       return (await import("./serve.js")).runServe(rest, io, io.outputGone !== undefined ? { outputGone: io.outputGone } : {});
+    case "stop":
+      return (await import("./stop.js")).runStop(rest, io);
     case "hook":
       await (await import("./hook.js")).runHook(rest);
       return 0;

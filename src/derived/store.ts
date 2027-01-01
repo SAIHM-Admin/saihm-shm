@@ -184,7 +184,8 @@ export class SaihmDerivedStore {
   async read(cellId: string): Promise<DerivedItem | undefined> {
     const entry = (await this.port.readIndex()).find((e) => e.cellId === cellId && !e.forgotten);
     if (entry === undefined) return undefined;
-    const bodies = await this.port.recallByQuery(headOf(entry.label, LABEL_QUERY_UNITS));
+    const label = headOf(entry.label, LABEL_QUERY_UNITS);
+    const bodies = await (this.port.recallOf !== undefined ? this.port.recallOf(cellId, label) : this.port.recallByQuery(label));
     const body = bodies.find((b) => b.cellId === cellId);
     return body === undefined ? undefined : parseDerivedCell(body.plaintext);
   }
@@ -375,7 +376,7 @@ export class SaihmDerivedStore {
     };
     const orderOf = (src: EvidenceRef): string | undefined =>
       given(src.order) ?? given(told.get(src.cellId)) ?? since(src.cellId) ?? (entry.get(src.cellId)?.forgotten === true ? "an order: a forgotten entry in the index" : erasedByShm.has(src.cellId) ? "built from a summary SHM erased" : undefined);
-    const omits = (src: EvidenceRef): boolean => canVouch && src.version !== undefined && listSays(src) === "omits" && orderOf(src) === undefined;
+    const omits = (src: EvidenceRef): boolean => canVouch && src.version !== undefined && L.leavesOut !== true && listSays(src) === "omits" && orderOf(src) === undefined;
     const omitted = new Set<string>(), ordered = new Set<string>();
     const turn = (id: string): number => this.askedAt.get(id) ?? -1;
     const byTurn = (a: string, b: string): number => turn(a) - turn(b);
@@ -419,6 +420,7 @@ export class SaihmDerivedStore {
       if (a.kind !== "found") return a.kind;
       return a.commitment === src.version || this.sameText(src.fingerprint, a.plaintext, entry.get(src.cellId)?.label) === true ? "same" : "new";
     };
+    const reasonOf = (row: Row): string => (L.leavesOut === true && (row === 5 || row === 6) ? `${rowReason(row)}. ${NEWER_CLIENT}` : rowReason(row));
     const goneById = new Set(unanswered.filter((id) => answers.get(id)?.kind === "not-found"));
     const lost = new Set(selfGone.filter((id) => answers.get(id)?.kind === "not-found" && !goneById.has(id)));
     const says: BrakeSays = {
@@ -454,7 +456,7 @@ export class SaihmDerivedStore {
     const missing = new Map<string, string>();
     const { held, waiting: unsure, follows } = await this.brake(recs, all, found, rows, says);
     const asking = new Set<string>();
-    const askFor = new Set<MintedRecord>(recs.filter((r) => r.forgotten === undefined && !lost.has(r.cellId)));
+    const askFor = new Set<MintedRecord>(recs.filter((r) => r.forgotten === undefined && !lost.has(r.cellId) && (r.erase ?? this.answers.get(r.cellId)) === undefined));
     for (const r of builtFrom(askFor, new Map(recs.filter((r) => !askFor.has(r)).map((r) => [r.cellId, r] as const)))) askFor.add(r);
     const unprinted = new Map<string, Set<string>>();
     const unlisted = new Map<string, Set<string>>();
@@ -495,8 +497,8 @@ export class SaihmDerivedStore {
         else if (waits) missing.set(src.cellId, HELD_ORIGINAL);
         else if (later) missing.set(src.cellId, NOT_SURE);
         else if (unopened) missing.set(src.cellId, NOT_OPENED);
-        else if (effect !== "serve" && row !== 2 && row !== 10) missing.set(src.cellId, unjudged ? NOT_JUDGED : rowReason(row));
-        const own = noPrint ? `original ${src.cellId}: ${NO_PRINT}` : unopened ? `original ${src.cellId}: ${NOT_OPENED}` : waits ? `${BRAKE_HELD} (original ${src.cellId})` : `original ${src.cellId}: ${later ? NOT_SURE : unjudged ? NOT_JUDGED : rowReason(row)}`;
+        else if (effect !== "serve" && row !== 2 && row !== 10) missing.set(src.cellId, unjudged ? NOT_JUDGED : reasonOf(row));
+        const own = noPrint ? `original ${src.cellId}: ${NO_PRINT}` : unopened ? `original ${src.cellId}: ${NOT_OPENED}` : waits ? `${BRAKE_HELD} (original ${src.cellId})` : `original ${src.cellId}: ${later ? NOT_SURE : unjudged ? NOT_JUDGED : reasonOf(row)}`;
         if (effect === "serve" && !closed && !isLive(src.cellId)) {
           unlisted.set(r.cellId, (unlisted.get(r.cellId) ?? new Set<string>()).add(src.cellId));
           if (row === 8 && !missing.has(src.cellId)) missing.set(src.cellId, UNLISTED_STANDS);
@@ -812,6 +814,7 @@ export class SaihmDerivedStore {
         }
         const erase = this.orderOn(was);
         if (erase !== undefined) this.answers.set(rec.cellId, erase);
+        for (const src of rec.sources) this.lastAnswer.delete(`${rec.cellId}\u0000${src.cellId}`);
         await this.ledger.reopen!({ ...rec, sources: rec.sources.map((src) => (src.order === undefined && orders.has(src.cellId) ? { ...src, order: orders.get(src.cellId)! } : src)), ...(erase !== undefined ? { erase } : {}) });
       }
     }));
@@ -1196,6 +1199,7 @@ export interface RuleCheckInput {
 export interface RuleListing {
   readonly complete: boolean;
   readonly refused: boolean;
+  readonly leavesOut?: boolean;
   commitment(cellId: string): string | undefined;
   version?(cellId: string): { readonly seq: string | null; readonly commitment: string } | undefined;
 }
@@ -1262,6 +1266,7 @@ const NOT_SURE = "SAIHM no longer shows it, nor more than 20 others, and has not
 
 const NOT_OPENED = "SAIHM shows this summary again, and SHM has not read it since: what is built from it is hidden until it has";
 
+const NEWER_CLIENT = "SAIHM's listing leaves out memories that only a newer SAIHM client can read, and it may be one of them: update that client";
 const NOT_JUDGED = "SAIHM cannot be reached, and no check has judged this summary yet: hidden until one does";
 
 const UNLISTED_STANDS = "the index no longer lists it and SAIHM could not be reached about it: its summary is served on SAIHM's last answer";

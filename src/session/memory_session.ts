@@ -23,6 +23,7 @@ import { bodiesNow, type BodyNow } from "../answer/bodies_now.js";
 import type { RankRetriever } from "../answer/answer_layer.js";
 import type { RerankingRankRetriever } from "../rerank/reranking_select.js";
 import { composeLeverStack, type LeverStackDeps } from "../tuning/lever_stack.js";
+import { only, passagesOn } from "../retrieval/inside.js";
 import {
   ThreadLifecycleRankRetriever,
   parseLifecycle,
@@ -403,7 +404,7 @@ export interface VersionStats {
   readonly hostUndelivered?: { readonly count: number; readonly ids: readonly string[] };
   readonly hostOwedLog?: { readonly setAside: number; readonly unreadable: number; readonly newer: number; readonly writeFailures: number; readonly pending: number };
   readonly atRestAtOpen?: AtRestReconcile;
-  readonly lastListing?: { readonly pages: number; readonly cells: number; readonly ms: number };
+  readonly lastListing?: { readonly pages: number; readonly cells: number; readonly ms: number; readonly needNewer?: number };
   readonly listingFailures: number;
   readonly listingMismatches: number;
   readonly derivedAtOpen?: { readonly erasedSources: number; readonly purgedChanged: number; readonly suppressed: number; readonly faults: number; readonly settlePending?: number };
@@ -562,7 +563,7 @@ class VersionKeeper implements VersionView {
   private listedAt: number | undefined;
   private listedWall: number | undefined;
   private readonly erasedBy = new Map<string, number>();
-  private lastListing: { pages: number; cells: number; ms: number } | undefined;
+  private lastListing: VersionStats["lastListing"];
   private listingFailures = 0;
   private listingMismatches = 0;
   derivedAtOpen: { erasedSources: number; purgedChanged: number; suppressed: number; faults: number; settlePending?: number } | undefined;
@@ -1647,6 +1648,10 @@ class VersionKeeper implements VersionView {
     return v === undefined ? undefined : { seq: v.seq, commitment: v.commitment, stamp: this.listedStamp };
   }
 
+  get leavesOut(): boolean {
+    return (this.lastListing?.needNewer ?? 0) > 0;
+  }
+
   isListed(cellId: string): boolean {
     return this.listed.has(cellId);
   }
@@ -1664,7 +1669,7 @@ class VersionKeeper implements VersionView {
     const maxPages = Math.min(MAX_LISTING_PAGES, Math.max(0, liveCells) + LISTING_PAGE_SLACK);
     const listed = new Map<string, { seq: string | null; commitment: string }>();
     const seenNext = new Set<string>();
-    let pages = 0;
+    let pages = 0, needNewer = 0;
     try {
       let after: string | undefined;
       for (;;) {
@@ -1689,6 +1694,7 @@ class VersionKeeper implements VersionView {
           if (listed.has(c.cellId)) throw new Error("an id was listed twice: the listing is not consistent");
           listed.set(c.cellId, { seq: c.seq, commitment: c.commitment });
         }
+        needNewer = Math.max(needNewer, page.needNewer ?? 0);
         if (page.next === null) break;
         seenNext.add(page.next);
         after = page.next;
@@ -1710,7 +1716,7 @@ class VersionKeeper implements VersionView {
     this.listedStamp = begun;
     this.listedAt = t0;
     this.listedWall = wall;
-    this.lastListing = { pages, cells: listed.size, ms: performance.now() - t0 };
+    this.lastListing = { pages, cells: listed.size, ms: performance.now() - t0, ...(needNewer > 0 ? { needNewer } : {}) };
     return true;
   }
 
@@ -3112,7 +3118,7 @@ export class MemorySession {
         try {
           if (cfg.substrate.recallByQueryWithMeta !== undefined) {
             const a = await cfg.substrate.recallByQueryWithMeta(c.probe);
-            r = { ok: true, bodies: a.bodies, cap: cfg.recallCap, ...(a.servedBy !== undefined ? { servedBy: a.servedBy } : {}) };
+            r = { ok: true, cap: cfg.recallCap, ...a };
           } else {
             r = { ok: true, bodies: await cfg.substrate.recallByQuery(c.probe), cap: cfg.recallCap };
           }
@@ -4447,6 +4453,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     };
   }
 
+  const texts = opts.port.texts?.bind(opts.port);
   const stackDeps: LeverStackDeps = {
     base: answerRetriever,
     labelOf: (id) => labelOf.get(id),
@@ -4454,6 +4461,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     ...(opts.reranker !== undefined ? { reranker: opts.reranker } : {}),
     stampOf,
     ...(opts.onRerankFallback !== undefined ? { onRerankFallback: opts.onRerankFallback } : {}),
+    ...(texts !== undefined ? { passages: (question, wanted, on) => { const may = warm.retriever.readable(on); return passagesOn(question, () => only(texts(), ({ cellId }) => may.has(cellId) && wanted.among?.has(cellId) !== false), wanted); } } : {}),
   };
   const stack = composeLeverStack(stackDeps, opts);
   answerRetriever = stack.retriever;
@@ -5468,7 +5476,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
     await judgeByRule(ruleCheck, raw, listedNow, budgetMs);
   };
   const judgeByRule = async (check: NonNullable<typeof ruleCheck>, raw: readonly IndexEntry[], listedNow: boolean, budgetMs: number): Promise<void> => {
-    const listing = { complete: listedNow, refused: versionKeeper.listRefused, commitment: (id: string) => (listedNow ? versionKeeper.listedVersion(id)?.commitment : undefined), version: (id: string) => (listedNow ? versionKeeper.listedVersion(id) : undefined) };
+    const listing = { complete: listedNow, refused: versionKeeper.listRefused, commitment: (id: string) => (listedNow ? versionKeeper.listedVersion(id)?.commitment : undefined), version: (id: string) => (listedNow ? versionKeeper.listedVersion(id) : undefined), leavesOut: listedNow && versionKeeper.leavesOut };
     let r: Awaited<ReturnType<typeof check>>;
     await Promise.all([forgetsOut, ...forgetsInFlight]);
     const reportsBefore = erasureReports;
@@ -5555,7 +5563,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
       for (const [id, why] of r.hidden) if (!since.has(id)) ruleHidden.set(id, why);
       keepUnjudged(raw);
       refuseAtOnce(r.hidden.keys());
-      for (const id of [...r.hidden.keys(), ...r.forgotten]) ordersOpen.delete(id);
+      for (const id of [...r.hidden.keys(), ...r.forgotten, ...(r.recordedErased ?? [])]) ordersOpen.delete(id);
       ruleServed = new Set(r.served);
       for (const id of r.served) if ((erasedCiting.get(id) ?? 0) <= reportsBefore) erasedCiting.delete(id), ordersOpen.delete(id);
       for (const id of r.forgotten) noteErased(id);

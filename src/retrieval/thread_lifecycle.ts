@@ -170,6 +170,8 @@ export class ThreadLifecycleRankRetriever implements RankRetriever {
   private stampsResolved = 0;
 
   selectScored?: (query: string, opts?: SelectOpts) => Promise<readonly ScoredHit[]>;
+  readonly things?: NonNullable<RankRetriever["things"]>;
+  readonly inside?: NonNullable<RankRetriever["inside"]>;
 
   constructor(
     private readonly base: RankRetriever,
@@ -183,6 +185,8 @@ export class ThreadLifecycleRankRetriever implements RankRetriever {
     if (this.base.selectScored) {
       this.selectScored = (query, opts) => this.selectScoredImpl(query, opts);
     }
+    if (base.things !== undefined) this.things = (words, opts) => base.things!(words, opts);
+    if (base.inside !== undefined) this.inside = (question, opts) => base.inside!(question, opts);
   }
 
   get stats(): ThreadLifecycleStats {

@@ -28,6 +28,7 @@ export interface HostHookClientOptions {
   readonly env?: Readonly<Record<string, string | undefined>>;
   readonly monoClock?: () => string | undefined;
   readonly whenDown?: () => string | undefined | Promise<string | undefined>;
+  readonly start?: (fresh: boolean) => string | undefined | Promise<string | undefined>;
 }
 
 export type HostHookClientOutcome =
@@ -222,8 +223,9 @@ export async function runHostHook(opts: HostHookClientOptions): Promise<HostHook
     const maxReply = posIntElse(opts.maxReplyBytes, 1024 * 1024);
     const ex = await post(target, path, JSON.stringify(forward), timeoutMs, maxReply, clockToSend(opts.monoClock ?? monoClockId));
     if (typeof ex === "string") {
+      const told = ex === "unreachable" && eventName !== "PreToolUse" ? await opts.start?.(eventName === "SessionStart" && forward["source"] !== "clear" && forward["source"] !== "compact") : undefined;
       if (ex === "unreachable" && eventName === "SessionStart" && opts.whenDown !== undefined && forward["source"] !== "clear" && forward["source"] !== "compact") {
-        const said = await opts.whenDown();
+        const said = told ?? (await opts.whenDown());
         if (typeof said === "string" && said !== "") opts.output.write(`${JSON.stringify({ systemMessage: said })}\n`);
       }
       return ex;

@@ -165,6 +165,8 @@ export async function acquireWriterLock(dir: string, opts: WriterLockOptions = {
     armExitHook();
     return handle(key, path, real, r);
   };
+  const look = (path: string) => stat(path).then((s) => ({ path, id: `${s.ino}-${s.mtimeMs}`, age: Math.abs(Date.now() - s.mtimeMs) }), () => undefined);
+  const old = async (): Promise<boolean> => ((await look(key))?.age ?? 0) >= CUT_LOCK_MS;
   const replace = async (left: string): Promise<WriterLock> => {
     const first = `${key}.turn`;
     const taken = (): StoreLockedError => new StoreLockedError(path, "lost-race", undefined, `another session is taking over the lock a stopped one left; try again in ${CUT_LOCK_MS / 1000} seconds`);
@@ -178,7 +180,6 @@ export async function acquireWriterLock(dir: string, opts: WriterLockOptions = {
       }
     };
     const dead: Array<{ path: string; id: string }> = [];
-    const look = (path: string) => stat(path).then((s) => ({ path, id: `${s.ino}-${s.mtimeMs}`, age: Math.abs(Date.now() - s.mtimeMs) }), () => undefined);
     let turn = first;
     while (!(await take(turn))) {
       const old = await look(turn);
@@ -190,8 +191,11 @@ export async function acquireWriterLock(dir: string, opts: WriterLockOptions = {
     try {
       for (const l of dead) if ((await look(l.path))?.id !== l.id) throw taken();
       ours = true;
-      if ((await readFile(key, "utf8").catch(() => undefined)) !== left) throw new StoreLockedError(path, "lost-race", undefined, "another session took over the lock a stopped one left");
-      await writeFileAtomic(key, body);
+      await writeFileAtomic(key, body, {
+        beforeRename: async () => {
+          if ((await readFile(key, "utf8").catch(() => undefined)) !== left || (cutOff(left) && !(await old()))) throw new StoreLockedError(path, "lost-race", undefined, "another session took over the lock a stopped one left");
+        },
+      });
       return await won();
     } finally {
       for (const path of ours ? [...dead.map((l) => l.path), turn] : [turn]) await unlink(path).catch(() => undefined);
@@ -211,8 +215,7 @@ export async function acquireWriterLock(dir: string, opts: WriterLockOptions = {
     const other = parseHolder(text);
     if (other === undefined) {
       if (!cutOff(text)) throw new StoreLockedError(path, "unreadable", undefined, "the lock file exists but is not a lock this build wrote; if no session runs on this directory, remove it by hand");
-      const age = Math.abs(Date.now() - (await stat(key).catch(() => ({ mtimeMs: Date.now() }))).mtimeMs);
-      if (age < CUT_LOCK_MS) throw new StoreLockedError(path, "unreadable", undefined, `the lock file exists but is empty or cut off: another session is starting, or its start was cut off; try again in ${CUT_LOCK_MS / 1000} seconds`);
+      if (!(await old())) throw new StoreLockedError(path, "unreadable", undefined, `the lock file exists but is empty or cut off: another session is starting, or its start was cut off; try again in ${CUT_LOCK_MS / 1000} seconds`);
       return replace(text);
     }
     const renamed = other.host !== host && other.boot !== undefined && boot !== undefined && sameLivenessDomain(other.boot, boot);

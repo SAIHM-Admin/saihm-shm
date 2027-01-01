@@ -1,6 +1,6 @@
 import type { RankRetriever } from "../answer/answer_layer.js";
 import { PseudoRelevanceExpander } from "../retrieval/query_expansion.js";
-import { RerankingRankRetriever, type PoolTextSource } from "../rerank/reranking_select.js";
+import { RerankingRankRetriever, type PassageSource, type PoolTextSource } from "../rerank/reranking_select.js";
 import type { Reranker } from "../rerank/types.js";
 import {
   ThreadLifecycleRankRetriever,
@@ -24,6 +24,7 @@ export interface LeverStackDeps {
   readonly reranker?: Reranker;
   readonly stampOf?: StampLookup;
   readonly onRerankFallback?: (err: unknown) => void;
+  readonly passages?: PassageSource;
 }
 
 export interface LeverStack {
@@ -44,7 +45,8 @@ export function composeLeverStack(deps: LeverStackDeps, profile: LeverProfile): 
 
   let rerankRetriever: RerankingRankRetriever | undefined;
   if (deps.reranker) {
-    const rr: { rerankK?: number; textOf?: PoolTextSource; onFallback?: (err: unknown) => void } = {};
+    const rr: { rerankK?: number; textOf?: PoolTextSource; passages?: PassageSource; onFallback?: (err: unknown) => void } = {};
+    if (deps.passages !== undefined) rr.passages = deps.passages;
     if (profile.rerankK !== undefined) rr.rerankK = profile.rerankK;
     if (deps.onRerankFallback !== undefined) rr.onFallback = deps.onRerankFallback;
     if (profile.rerankOnBody && !deps.bodies) {

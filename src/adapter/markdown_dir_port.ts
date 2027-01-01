@@ -2,9 +2,12 @@ import { createHash } from "node:crypto";
 import { lstatSync, readdirSync } from "node:fs";
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { basename, extname, join } from "node:path";
-import type { IndexEntry, RecalledBody, SaihmReadPort } from "../saihm_client/types.js";
+import type { IndexEntry, RecalledBody, SaihmReadPort, StoredText } from "../saihm_client/types.js";
 import type { LifecycleStamp, StampLookup, StampSource } from "../retrieval/thread_lifecycle.js";
-import { describeDocument } from "./frontmatter.js";
+import { isDerivedLabel } from "../derived/codec.js";
+import { wordsOf } from "../retrieval/words.js";
+import { describeDocument, truncateCodePoints } from "./frontmatter.js";
+import { storedText } from "../retrieval/inside.js";
 import { hourlyEpoch } from "./epoch.js";
 
 const DEFAULTS = {
@@ -47,7 +50,7 @@ interface Doc extends ReadText {
   readonly file: string;
   readonly label: string;
   readonly body: string;
-  readonly searchLower: string;
+  readonly stored: StoredText;
   readonly epoch: number;
   readonly byteSize: number;
 }
@@ -238,14 +241,16 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
         }
         throw e;
       }
-      const { label, stamp, body, epoch: authored, docType } = describeDocument(text, this.labelChars);
+      const { label: begins, stamp, body, epoch: authored, docType, title } = describeDocument(text, this.labelChars), called = calledOf(cellId);
+      const label = title === undefined ? begins : titled(begins, title || called, this.labelChars);
       if (authored !== undefined) dated++;
+      const before = this.docOf.get(cellId);
       docs.push({
         cellId,
         file: name,
         label,
         body: text,
-        searchLower: `${label}\n${body}`.toLowerCase(),
+        stored: before?.body === text ? before.stored : storedText(cellId, text, { start: text.length - body.length, name: called }),
         epoch: authored ?? hourlyEpoch(Number(st.mtimeMs)),
         byteSize: Buffer.byteLength(text, "utf8"),
         size: st.size,
@@ -279,18 +284,32 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
     }));
   }
 
+  *texts(): Iterable<StoredText> {
+    for (const { stored } of this.docs) yield stored;
+  }
+
   async recallByQuery(query: string): Promise<RecalledBody[]> {
     const q = query.toLowerCase().trim();
     if (q === "") return [];
     const out: RecalledBody[] = [];
     for (const d of this.docs) {
       if (out.length >= this.recallCap) break;
-      if (d.searchLower.includes(q)) {
+      if (d.stored.low!.includes(q, d.stored.start) || d.label.toLowerCase().includes(q)) {
         out.push({ cellId: d.cellId, plaintext: d.body, epoch: d.epoch, tier: DEFAULTS.tier });
       }
     }
     return out;
   }
+}
+
+const calledOf = (stem: string): string =>
+  stem.replace(/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}/gi, " ").split(/(?<!\d)[-_.\s]+|[-_.\s]+(?!\d)/).filter((w) => w !== "" && !/^(?![a-f]+\d+$|\d+[a-f]+$)(?:(?=.*\d)(?=.*[a-f])[0-9a-f]{7,}|\d{9,})$/i.test(w)).join(" ");
+
+const ANY_NAME = new Set("readme index untitled note notes doc docs document page draft copy file memo new".split(" "));
+const DATE = /^\d{4}[-_. ]?[01]\d(?:[-_. ]?[0-3]\d)?$/;
+function titled(begins: string, title: string, most: number): string {
+  const said = new Set(wordsOf(begins)), news = DATE.test(title) ? !begins.includes(title) : wordsOf(title).some((w) => !said.has(w) && !ANY_NAME.has(w));
+  return isDerivedLabel(begins) || !/[\p{L}\p{N}]/u.test(begins) || !news ? begins : truncateCodePoints(`${title}: ${begins}`, most);
 }
 
 function stemOf(name: string): string {

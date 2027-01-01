@@ -2,15 +2,20 @@ import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-const PUBLIC_NAME = "@saihm/shm";
+export const PUBLIC_NAME = "@saihm/shm";
 
-export function startCommand(packageJson: URL = new URL("../../package.json", import.meta.url)): string {
+export function publishedAs(packageJson: URL = new URL("../../package.json", import.meta.url)): string | undefined {
   try {
     const p = JSON.parse(readFileSync(packageJson, "utf8")) as { readonly name?: unknown; readonly version?: unknown };
-    if (p.name === PUBLIC_NAME && typeof p.version === "string" && /^\d+\.\d+\.\d+[0-9A-Za-z.+-]{0,32}$/.test(p.version)) return `npx -y ${PUBLIC_NAME}@${p.version} serve`;
+    return p.name === PUBLIC_NAME && typeof p.version === "string" && /^\d+\.\d+\.\d+[0-9A-Za-z.+-]{0,32}$/.test(p.version) ? `${PUBLIC_NAME}@${p.version}` : undefined;
   } catch {
+    return undefined;
   }
-  return "shm serve";
+}
+
+export function startCommand(packageJson?: URL): string {
+  const published = publishedAs(packageJson);
+  return published === undefined ? "shm serve" : `npx -y ${published} serve`;
 }
 
 export function homeBefore(socket: string | undefined, homeDir: string = homedir()): string {

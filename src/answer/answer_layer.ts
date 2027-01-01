@@ -1,4 +1,4 @@
-import type { Scope, SelectOpts } from "../retrieval/scope.js";
+import type { AdmissionOpts, Scope, SelectOpts } from "../retrieval/scope.js";
 import type { AbstentionConfig, Answerer, BodySource, GroundedAnswer, GroundingBudgetAudit } from "./types.js";
 import { estimateTokens, type TokenEstimate } from "../inject/token_estimate.js";
 import type { RecalledBody } from "../saihm_client/types.js";
@@ -6,17 +6,49 @@ import { DEFAULT_ABSTENTION } from "./types.js";
 import { buildContext } from "./context.js";
 import { decideAbstention } from "./gate.js";
 import type { RankedHit } from "../retrieval/semantic.js";
+import type { Things } from "../retrieval/things.js";
 
 export interface ScoredHit {
   readonly cellId: string;
   readonly score: number;
   readonly text?: string;
+  readonly ofDay?: true;
+}
+
+export interface Around {
+  readonly also?: readonly Beside[];
+  readonly length?: number;
+  readonly year?: number;
+  readonly lines?: readonly string[];
+}
+export interface Beside extends Omit<Around, "also"> {
+  readonly passage: string;
+  readonly again?: true;
+}
+export type Passages = ReadonlyMap<string, string> & { readonly around?: ReadonlyMap<string, Around> };
+
+export interface InsideHit extends ScoredHit {
+  readonly passage: string;
+  readonly around?: Around;
+  readonly repeats?: true;
+  readonly said?: true;
+  readonly behind?: true;
+}
+
+export interface InsideOpts extends SelectOpts {
+  readonly among?: ReadonlySet<string>;
+  readonly each?: number;
+  readonly also?: ReadonlySet<string>;
+  readonly told?: readonly string[];
+  readonly toldToo?: boolean;
 }
 
 export interface RankRetriever {
   select(query: string, opts?: SelectOpts): Promise<string[]>;
   selectScored?(query: string, opts?: SelectOpts): Promise<readonly ScoredHit[]>;
   selectDetailed?(query: string, opts?: SelectOpts): Promise<readonly RankedHit[]>;
+  things?(words: Iterable<string>, opts?: AdmissionOpts): Things;
+  inside?(question: string, opts?: InsideOpts): Promise<readonly InsideHit[]>;
 }
 
 export interface AnswerLayerConfig {

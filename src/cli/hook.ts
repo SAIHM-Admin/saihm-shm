@@ -32,6 +32,7 @@ export function parseHookArgs(argv: readonly string[]): Omit<HostHookClientOptio
     ...(values["timeout-ms"] !== undefined ? { timeoutMs: Number(values["timeout-ms"]) } : {}),
     ...(values.path !== undefined ? { path: values.path } : {}),
     ...(values["say-when-down"] === true ? { whenDown: async () => (await import("../host/down_notice.js")).downNotice(values.socket) } : {}),
+    start: async (fresh) => (await import("../host/start_service.js")).startAndSay(values.socket, fresh),
   };
 }
 

@@ -324,6 +324,7 @@ export interface HttpServiceOptions {
   readonly allowedHosts?: readonly string[];
   readonly socketPath?: string;
   readonly hook?: HostHookHandler;
+  readonly stop?: (again: boolean) => void;
 }
 
 export interface HttpService {
@@ -492,6 +493,11 @@ export async function serveHttp(handlers: ServiceHandlers, opts: HttpServiceOpti
           ...(asOfRaw !== null ? { asOfEpoch: Number(asOfRaw) } : {}),
           ...(text !== undefined ? { text } : {}),
         }));
+      }
+      if (method === "POST" && url.pathname === "/stop" && opts.stop !== undefined && opts.socketPath !== undefined) {
+        const stop = opts.stop, again = url.searchParams.get("again") === "1";
+        res.once("close", () => stop(again));
+        return json(res, 202, { stopping: true });
       }
       if (method === "POST" && url.pathname === "/hook" && opts.hook !== undefined) {
         const hook = opts.hook;
