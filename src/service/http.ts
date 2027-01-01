@@ -358,6 +358,16 @@ function parseJsonBody(body: Buffer): Record<string, unknown> {
   }
 }
 
+const RECALL_PARAMETERS: ReadonlySet<string> = new Set(["q", "k", "asOfEpoch", "text", "recipe", "levers", "workstream", "session"]);
+
+function parseJsonText(text: string, what: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new ServiceError(400, `${what} is not JSON`);
+  }
+}
+
 function json(res: ServerResponse, status: number, body: unknown): void {
   const text = JSON.stringify(body) + "\n";
   res.writeHead(status, { "content-type": "application/json" });
@@ -484,16 +494,26 @@ export async function serveHttp(handlers: ServiceHandlers, opts: HttpServiceOpti
       if (!(method === "POST" && url.pathname === "/hook")) heartbeat?.finished(req.socket);
       if (method === "GET" && url.pathname === "/health") return json(res, 200, handlers.health());
       if (method === "GET" && url.pathname === "/recall") {
+        const ignored = [...new Set(url.searchParams.keys())].filter((name) => !RECALL_PARAMETERS.has(name)).slice(0, 20).map((name) => name.slice(0, 100));
         const kRaw = url.searchParams.get("k");
         const asOfRaw = url.searchParams.get("asOfEpoch");
-        const text = parseRecallTextFlag(url.searchParams.getAll("text"));
-        return json(res, 200, await handlers.recall({
+        const text = parseRecallTextFlag(url.searchParams.getAll("text")), leversRaw = url.searchParams.get("levers");
+        const given = Object.fromEntries(["recipe", "workstream", "session"].flatMap((name) => { const its = url.searchParams.get(name); return its === null ? [] : [[name, its]]; }));
+        const reply = await handlers.recall({
           q: url.searchParams.get("q") ?? "",
           ...(kRaw !== null ? { k: Number(kRaw) } : {}),
           ...(asOfRaw !== null ? { asOfEpoch: Number(asOfRaw) } : {}),
           ...(text !== undefined ? { text } : {}),
-        }));
+          ...given,
+          ...(leversRaw !== null ? { levers: parseJsonText(leversRaw, "levers") } : {}),
+        });
+        return json(res, 200, ignored.length > 0 ? { ...reply, ignored } : reply);
       }
+      if (method === "GET" && url.pathname === "/recipe") {
+        const session = url.searchParams.get("session");
+        return json(res, 200, await handlers.recipe(session !== null ? { session } : {}));
+      }
+      if (method === "POST" && url.pathname === "/recipe") return json(res, 200, await handlers.choose(await readJson(req, maxBody)));
       if (method === "POST" && url.pathname === "/stop" && opts.stop !== undefined && opts.socketPath !== undefined) {
         const stop = opts.stop, again = url.searchParams.get("again") === "1";
         res.once("close", () => stop(again));

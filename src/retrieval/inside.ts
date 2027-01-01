@@ -1,6 +1,7 @@
 import type { Around, Beside, InsideHit, Passages } from "../answer/answer_layer.js";
 import type { StoredText } from "../saihm_client/types.js";
-import { asksHeld, beginsWith, dayPoints, daysAsked, daysIn, A_LABEL, entriesIn, indentOf, isDay, isLikeName, likelyDay, likeliness, meantBy, monthsIn, namesYear, nearest, onlyDays, OTHER_YEAR, rather, SENTENCES, yearlyOf, type Entry, daysApart, isLone, writtenAs } from "./days.js";
+import { asksHeld, beginsWith, dayPoints, daysAsked, daysIn, A_LABEL, entriesIn, indentOf, isDay, isLikeName, isOfCalendar, isOlder, likelyDay, likeliness, meantBy, monthsIn, namesYear, nearest, nearestPlace, onlyDays, OTHER_YEAR, rather, SENTENCES, yearlyOf, type Entry, daysApart, isLone, writtenAs, isPageOf } from "./days.js";
+import { namesIn } from "./names.js";
 import { SMALL } from "./words.js";
 
 export interface Passage {
@@ -14,9 +15,11 @@ export interface Passage {
   readonly asks?: string;
   readonly less?: number;
   readonly named?: true;
+  readonly called?: true;
   readonly behind?: true;
   readonly second?: true;
   readonly more?: number;
+  readonly on?: number;
   readonly around?: Around;
   readonly beside?: true;
   readonly having?: number;
@@ -33,6 +36,15 @@ function monthsOf(of: StoredText): readonly Entry[] {
   const its = monthsRead.get(of) ?? monthsIn(of.text, of.start ?? 0, of.cellId);
   if (!monthsRead.has(of)) monthsRead.set(of, its);
   return its;
+}
+export async function readAhead(texts: Iterable<StoredText>, going: () => boolean = () => true): Promise<void> {
+  for (const of of texts) {
+    if (entriesRead.has(of) && monthsRead.has(of)) continue;
+    await new Promise<void>((next) => void setImmediate(next));
+    if (!going()) return;
+    entriesOf(of);
+    monthsOf(of);
+  }
 }
 const ENTRY_CHARS = 600;
 const lengthOf = ({ text }: StoredText, { at, to }: Entry): number => text.slice(at, to).trim().length;
@@ -232,6 +244,10 @@ function heaviest(places: readonly Place[], weights: readonly number[]): { reado
   return best;
 }
 
+const RARE = 0.02;
+const MORE_PLACES = 5;
+const PLACE_CHARS = 300;
+
 const MOST_OTHERS = 16;
 
 export interface Wanted {
@@ -271,6 +287,11 @@ export function passagesIn(question: string | readonly string[], texts: Iterable
     for (const e of entriesOf(of)) if (asked.some((q) => isDay(q, e))) onAny.push([of, e]);
   }
   const meant = meantBy(asked, onAny.map(([, e]) => likelyDay(e))), closest = nearest(asked), onDay = new Map<StoredText, Entry[]>();
+  const on = new Map<StoredText, number>(), from = closest[0]?.spans.find((s) => s.year)?.from ?? 0;
+  for (const [of, e] of onAny) {
+    const day = likelyDay(e).spans.find((s) => s.year)?.from;
+    if (day !== undefined && !(Math.abs((on.get(of) ?? Infinity) - from) <= Math.abs(day - from))) on.set(of, day);
+  }
   for (const [of, e] of onAny) if (meant.some((q) => isDay(q, e))) {
     const on = onDay.get(of);
     if (on === undefined) onDay.set(of, [e]);
@@ -306,9 +327,25 @@ export function passagesIn(question: string | readonly string[], texts: Iterable
       const by = questions[its]!, far = !closest.some((q) => isDay(q, e)), rival = rivals.has(e) || (!plainly[its]! && askedBy[its]!.some((d) => isDay(d, e) && d.spans.some((s) => !s.year))) || !namesYear(of.cellId) || !(yearly ??= yearlyOf(seen.map(({ cellId }) => cellId), meant, questions.join(" "))).has(of.cellId) ? 0 : 1 + apart(e);
       const others = othersOf(x), full = lengthOf(of, e), year = yearOf(e);
       const beside: Around = { ...(others.length === 0 ? {} : { also: others.map((y) => ({ ...besideOf(of, y.e), ...(isAgain(y.e, e) ? { again: true as const } : {}) })) }), ...(full > text.length ? { length: full } : {}), ...(year === undefined ? {} : { year }), ...linesOf(of, e) };
-      found.push({ weight: ON_DAY / (1 + rival) + weight, of, at: e.at, passage: { cellId: of.cellId, text, ...(x === alone ? { beside: true as const } : {}), ...(Object.keys(beside).length === 0 ? {} : { around: beside }), ...(of.name !== undefined ? { name: of.name } : {}), ...(below === undefined ? {} : { below }), ...(typeof question === "string" ? {} : { asks: by }), more: Math.max(0, points - (far ? OTHER_YEAR : 0)), ...((onDay.size <= FEW || plainly[its]!) && !far ? { named: true as const } : {}), ...(unsure ? {} : rival > 0 || (plainly[its]! && likely < said[0]!.likely) ? { behind: true as const } : likely < said[0]!.likely || (likely === said[0]!.likely && (under < said[0]!.under || called < said[0]!.called)) ? { second: true as const } : {}) } });
+      found.push({ weight: ON_DAY / (1 + rival) + weight, of, at: e.at, passage: { cellId: of.cellId, text, ...(x === alone ? { beside: true as const } : {}), ...(Object.keys(beside).length === 0 ? {} : { around: beside }), ...(of.name !== undefined ? { name: of.name } : {}), ...(below === undefined ? {} : { below }), ...(typeof question === "string" ? {} : { asks: by }), more: Math.max(0, points - (far ? OTHER_YEAR : 0)), ...(on.has(of) ? { on: on.get(of)! } : {}), ...((onDay.size <= FEW || plainly[its]!) && !far ? { named: true as const } : {}), ...(unsure ? {} : rival > 0 || (plainly[its]! && likely < said[0]!.likely) ? { behind: true as const } : likely < said[0]!.likely || (likely === said[0]!.likely && (under < said[0]!.under || called < said[0]!.called)) ? { second: true as const } : {}) } });
     }
   }
+  const named = questions.map(namesIn), few = Math.max(FEW, Math.floor(count * RARE)), isCalled = stems.map((s, i) => count >= TO_TELL && holds[i]! > 0 && holds[i]! <= few && !EXACT.test(s.begins));
+  const callsIt = (i: number, text: string, { at, end }: { readonly at: number; readonly end: number }): boolean => {
+    if (!isCalled[i]!) return false;
+    const word = text.slice(at, end), said = word.toLowerCase(), one = said.replace(/s$/, "");
+    return named.some(({ words, plain }, q) => words.has(said) || words.has(one) || (plain && /^\p{Lu}/u.test(word) && its[q]!.includes(i) && !isOfCalendar(said) && (lowerCase(questions[q]!).match(TOLD_WORD) ?? []).some((w) => w === said || w === one)));
+  };
+  const calledAt = (of: StoredText, places: readonly Place[], from: number, to: number, [begin, end]: readonly [number, number]): { readonly called?: true; readonly around?: Around } => {
+    const on = new Set(places.filter((p) => p.at >= from && p.end <= to && callsIt(p.i, of.text, p)).map((p) => p.i));
+    if (on.size === 0) return {};
+    const others = new Map<number, string>();
+    for (const p of places) if (on.has(p.i) && (p.end <= begin || p.at >= end) && callsIt(p.i, of.text, p)) {
+      const line = of.text.lastIndexOf("\n", p.at) + 1, next = of.text.indexOf("\n", p.at), to = next < 0 ? of.text.length : next, [a, b] = to - line <= PLACE_CHARS ? [line, to] : around(of.text, line, p.at, p.end);
+      if (b <= begin || a >= end) others.set(a, of.text.slice(a, b).trim());
+    }
+    return { called: true, ...(others.size === 0 || others.size > MORE_PLACES ? {} : { around: { also: [...others].sort(([a], [b]) => b - a).map(([, passage]) => ({ passage })) } }) };
+  };
   let looked = 0;
   for (const { of, low, first } of near) {
     if (looked > CLOSELY_CHARS && !also.has(of.cellId)) continue;
@@ -322,7 +359,7 @@ export function passagesIn(question: string | readonly string[], texts: Iterable
       if (!(weight > 0)) break;
       const held = new Set(places.filter(({ at, end }) => at >= from && end <= to).map(({ i }) => i)), holds = its.map((some) => some.reduce((sum, i) => (held.has(i) ? sum + rare[i]! : sum), 0));
       const by = questions[holds.indexOf(Math.max(...holds))]!, [begin, end] = around(of.text, of.start ?? 0, from, to), less = lessOf(of.text, begin, end, by);
-      found.push({ weight, of, at: begin, passage: { cellId: of.cellId, text: of.text.slice(begin, end).trim(), ...(of.name !== undefined ? { name: of.name } : {}), ...(typeof question === "string" ? {} : { asks: by }), ...(less > 0 ? { less } : {}), ...([...held].some((i) => exact[i]) ? { named: true as const } : {}), ...(having !== undefined ? { having: Math.min(...[...held].map((i) => having[i]!)) } : {}) } });
+      found.push({ weight, of, at: begin, passage: { cellId: of.cellId, text: of.text.slice(begin, end).trim(), ...(of.name !== undefined ? { name: of.name } : {}), ...(typeof question === "string" ? {} : { asks: by }), ...(less > 0 ? { less } : {}), ...([...held].some((i) => exact[i]) ? { named: true as const } : {}), ...calledAt(of, places, from, to, [begin, end]), ...(having !== undefined ? { having: Math.min(...[...held].map((i) => having[i]!)) } : {}), ...(on.has(of) ? { on: on.get(of)! } : {}) } });
       places = places.filter(({ at, end }) => end <= from || at >= to);
     }
   }
@@ -536,6 +573,10 @@ export function passagesOn(question: string, texts: () => Iterable<StoredText>, 
 }
 
 export const UNSAID = 0, ANSWERS = 1;
+export function asksInside(question: string, labels: readonly { readonly cellId: string; readonly ofDay: boolean; readonly on?: number | undefined; readonly within?: boolean }[]): boolean {
+  const asked = daysAsked(question), isNow = labels.map(({ ofDay, on }) => ofDay && !isOlder(asked, on));
+  return asksHeld(asked) || (onlyDays(question) && !labels.slice(0, OWN).some(({ cellId }, i) => isNow[i] && isPageOf(asked, cellId))) || (!isNow.includes(true) && labels.slice(0, OWN).some(({ ofDay, within }) => ofDay || within === true));
+}
 const NEARLY = 0.8;
 export function sentenceOn(question: string, text: string): string | undefined {
   const stems = stemsOf(question), its = text.split("\n").flatMap((line) => line.split(SENTENCES)).map((s) => s.trim());
@@ -567,13 +608,13 @@ export function answering(hits: readonly InsideHit[]): Passages {
   return Object.assign(new Map([...best].flatMap(([id, h]) => (h === undefined ? [] : [[id, h.passage] as const]))), around.size === 0 ? {} : { around });
 }
 
-export function placed<H extends { readonly cellId: string; readonly score: number; readonly said?: true; readonly behind?: true }>(order: readonly string[], fits: (id: string) => number, hits: readonly H[], floor = ANSWERS, lone = -Infinity): { readonly order: string[]; readonly came: readonly H[] } {
-  const out = [...order], came: H[] = [], first = firstOf(order), its = new Map(out.map((id) => [id, fits(id)])), rivals = new Set(hits.flatMap((h) => (h.behind === true ? [h.cellId] : [])));
+export function placed<H extends { readonly cellId: string; readonly score: number; readonly said?: true; readonly behind?: true; readonly ofDay?: true }>(order: readonly string[], fits: (id: string) => number, hits: readonly H[], floor = ANSWERS, lone = -Infinity, elsewhen: ReadonlySet<string> = new Set()): { readonly order: string[]; readonly came: readonly H[] } {
+  const out = [...order], came: H[] = [], first = firstOf(order), its = new Map(out.map((id) => [id, fits(id)])), rivals = new Set(hits.flatMap((h) => (h.behind === true ? [h.cellId] : []))), ofIt = new Set(hits.flatMap((h) => (h.ofDay === true ? [h.cellId] : [])));
   for (const { cellId, score, said } of hits) if (first.has(cellId)) its.set(cellId, Math.max(said === true ? Math.min(score, AT_ALL) : score, its.get(cellId)!));
   for (const hit of hits) {
     const { cellId } = hit, sure = hit.score >= Math.max(floor, ANSWERS), score = sure ? Math.min(hit.score - SURE, hit.said === true ? AT_ALL : Infinity) : hit.score - UNSURE;
     if (!sure && (hit.said === true || !(score > floor) || (out.length === 0 && hit.score < lone))) continue;
-    const was = out.indexOf(cellId), before = out.findIndex((id) => id !== cellId && (its.get(id)! < score || (sure && hit.behind !== true && rivals.has(id)))), at = before < 0 ? out.length : before;
+    const was = out.indexOf(cellId), before = out.findIndex((id) => id !== cellId && (its.get(id)! < score || (sure && hit.behind !== true && (rivals.has(id) || (hit.ofDay === true && elsewhen.has(id) && !ofIt.has(id)))))), at = before < 0 ? out.length : before;
     if (!sure && before < 0 && out.length > 0) continue;
     if (was >= 0 && was < at) continue;
     if (was >= 0) out.splice(was, 1);
@@ -582,4 +623,17 @@ export function placed<H extends { readonly cellId: string; readonly score: numb
     came.push(hit);
   }
   return { order: out, came };
+}
+
+export function placedByYear<H extends Parameters<typeof placed>[2][number] & { readonly on?: number }>(question: string, order: readonly string[], fits: (id: string) => number, hits: readonly H[], on: Map<string, number>, ...more: [floor?: number, lone?: number, elsewhen?: ReadonlySet<string>]): { readonly order: string[]; readonly came: readonly H[] } {
+  const { order: all, came } = placed(order, fits, hits, ...more), others = new Map<string, H>();
+  for (const h of hits) if (h.on !== undefined) {
+    on.set(h.cellId, h.on);
+    if (!all.includes(h.cellId) && (!others.has(h.cellId) || (h.ofDay === true && others.get(h.cellId)!.ofDay !== true))) others.set(h.cellId, h);
+  }
+  const its = nearestPlace(question, [...all, ...others.keys()], on), hit = its === undefined ? undefined : others.get(its.near);
+  if (hit !== undefined) return { order: [...all.slice(0, its!.to), hit.cellId, ...all.slice(its!.to)], came: [...came, hit] };
+  const isEntry = (h: H): boolean => h.ofDay === true && h.behind !== true, asked = onlyDays(question) ? daysAsked(question) : [];
+  const entry = asked.length === 0 || all.slice(0, OWN).some((id) => isPageOf(asked, id) || hits.some((h) => h.cellId === id && isEntry(h))) ? undefined : hits.find(isEntry);
+  return entry === undefined || all.length === 0 ? { order: all, came } : { order: [all[0]!, entry.cellId, ...all.slice(1).filter((id) => id !== entry.cellId)], came: came.includes(entry) ? came : [...came, entry] };
 }

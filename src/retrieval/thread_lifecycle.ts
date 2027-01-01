@@ -11,6 +11,7 @@ export interface LifecycleStamp {
   readonly status?: ThreadStatus;
   readonly kind?: string;
   readonly conventionVersion?: number;
+  readonly replacedBy?: string;
 }
 
 export type StampLookup = (cellId: string) => LifecycleStamp;
@@ -22,7 +23,13 @@ export interface StampSource {
 export type DemoteMode = false | "floor" | number;
 
 const STATUS_RE = /(?:^|[\s|,;])status\s*[:=]\s*(open|paused|closed)\b/i;
-const THREAD_RE = /(?:^|[\s|,;])thread\s*[:=]\s*([a-z0-9][a-z0-9-]*)/i;
+const THREAD_RE = /(?:^|[\s|,;])thread\s*[:=]\s*([\p{L}\p{N}](?:[\p{L}\p{M}\p{N}_./-]*[\p{L}\p{M}\p{N}])?)/iu;
+const AFTER_NAME = /\s[#(—–-]|[,;|[\]]|\s(?:thread|status|kind|convention-?version)\s*[:=]/iu;
+export function threadName(written: string): string | undefined {
+  const said = written.trim().replace(/^\[(?!\[)/, "").replace(/^(["'])(.*?)\1.*$/, "$2").replace(/^\[\[([^\]|#]*).*$/, "$1"), name = (said.split(AFTER_NAME)[0] ?? "").trim().replace(/\s+/g, " ").normalize("NFC").toLowerCase();
+  return /[\p{L}\p{N}]/u.test(name) && name.length <= 100 ? name : undefined;
+}
+export const threadKey = (name: string): string => (threadName(name) ?? "").replace(/[\s_-]+/g, "-");
 const KIND_RE = /(?:^|[\s|,;])kind\s*[:=]\s*([a-z][a-z0-9-]*)/i;
 const CONV_RE = /(?:^|[\s|,;])(?:convention-version|conv-v)\s*[:=]\s*(\d{1,4})\b/i;
 
@@ -34,7 +41,7 @@ export function parseLifecycle(text: string): LifecycleStamp {
     conventionVersion?: number;
   } = {};
   const t = THREAD_RE.exec(text);
-  if (t?.[1]) out.thread = t[1].toLowerCase();
+  if (t?.[1]) out.thread = t[1].normalize("NFC").toLowerCase();
   const s = STATUS_RE.exec(text);
   if (s?.[1]) out.status = s[1].toLowerCase() as ThreadStatus;
   const k = KIND_RE.exec(text);
@@ -172,6 +179,7 @@ export class ThreadLifecycleRankRetriever implements RankRetriever {
   selectScored?: (query: string, opts?: SelectOpts) => Promise<readonly ScoredHit[]>;
   readonly things?: NonNullable<RankRetriever["things"]>;
   readonly inside?: NonNullable<RankRetriever["inside"]>;
+  readonly everywhere?: true;
 
   constructor(
     private readonly base: RankRetriever,
@@ -187,6 +195,7 @@ export class ThreadLifecycleRankRetriever implements RankRetriever {
     }
     if (base.things !== undefined) this.things = (words, opts) => base.things!(words, opts);
     if (base.inside !== undefined) this.inside = (question, opts) => base.inside!(question, opts);
+    if (base.everywhere === true) this.everywhere = true;
   }
 
   get stats(): ThreadLifecycleStats {

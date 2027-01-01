@@ -14,7 +14,7 @@ that puts that memory to work.
 
 <table>
   <tr>
-    <td width="50%"><a href="https://www.youtube.com/watch?v=yCWfsGnp0rE"><img src="https://img.youtube.com/vi/yCWfsGnp0rE/maxresdefault.jpg" alt="Watch on YouTube: SAIHM Short Overview, 6 minutes" width="100%"></a></td>
+    <td width="50%"><a href="https://www.youtube.com/watch?v=3b0VVFRR7O8"><img src="https://img.youtube.com/vi/3b0VVFRR7O8/maxresdefault.jpg" alt="Watch on YouTube: SAIHM Short Overview, 6 minutes" width="100%"></a></td>
     <td width="50%"><a href="https://www.youtube.com/watch?v=t3rXudDKank"><img src="https://img.youtube.com/vi/t3rXudDKank/maxresdefault.jpg" alt="Watch on YouTube: SAIHM Detailed Overview, 30 minutes" width="100%"></a></td>
   </tr>
   <tr>
@@ -42,13 +42,18 @@ whatever its read port supplies, your SAIHM cells included through a read port o
   brings forward only what the current task needs, within a budget that you or your agents
   can set in your own code. The context window stays clean and tasks stay apart.
 - **Ready before the question.** SHM puts the relevant memories in front of your agent
-  as the work begins, and records why each one was chosen.
+  as the work begins, and records why each one was chosen. In Claude Code a session and each of
+  its helpers start with the corrections in your notes: what you said once is there before the
+  next step ([how](#what-a-session-starts-with)).
+- **A recipe for each task.** One word switches how SHM looks: `fast-and-lean` for quick questions,
+  `deep-recall` for an audit, and five more, for a session, for one question or for all, while SHM
+  runs ([recipes](#recipes)).
 - **Private by design.** SHM runs on your side, next to your agent, and its models run on
   your own machine. The memories, index and answers it keeps are encrypted under a key you
-  hold. Its bookkeeping (cell ids, feed positions, workstream names, and which memory was
-  derived from which) is kept in owner-only files. So are the `shm` command's own files: its
-  configuration (folder paths), SHM's store key, and a copy of each Claude Code settings file
-  it changes, taken before the change.
+  hold. Its bookkeeping (cell ids, feed positions, workstream names, which memory was
+  derived from which, which notes are corrections, and the recipe that a session chose) is kept in
+  owner-only files. So are the `shm` command's own files: its configuration (folder paths), SHM's
+  store key, and a copy of each Claude Code settings file it changes, taken before the change.
 - **Erasure that reaches every copy SHM holds.** In your own code, when SHM reads your memories
   from SAIHM and one is erased there, SHM stops serving it and removes it from its index and its
   caches. SHM checks what it derived from your memories against SAIHM at every open and refresh.
@@ -65,8 +70,7 @@ whatever its read port supplies, your SAIHM cells included through a read port o
 SHM is for teams and builders whose agents use SAIHM, on any plan, the free plan included, and want
 their memory to do more of the work. It runs beside any agent that reaches SAIHM, through the
 SAIHM client or an MCP client. `shm setup` wires it into Claude Code, and any other agent can use it
-through the [library](#developer-guide), or, like Codex, through SHM's MCP recall tool ([how](#settings))
-while SHM's service runs.
+through the [library](#developer-guide), or, like Codex, through SHM's MCP recall tool ([how](#settings)).
 
 ## Get started
 
@@ -79,19 +83,20 @@ Claude Code keeps for your project.
    starts and each time it rebuilds its index, also when all your notes are on your own machine.
 
 2. **Set up SHM** in the project where you use Claude Code. Name your notes folder, or leave `--notes` out to use the
-   project's own Claude Code memory folder. Setup shows its plan and asks before it writes: answer `y`.
+   project's own Claude Code memory folder. Setup shows its plan and asks before it writes: answer `y`. At its end it
+   starts SHM's service in the background. The first start takes some minutes, because it downloads two small models;
+   `npx -y @saihm/shm@0.43.0 status` says when it answers.
 
    ```bash
-   npx -y @saihm/shm@0.42.0 setup --notes ~/notes
+   npx -y @saihm/shm@0.43.0 setup --notes ~/notes
    ```
 
-3. **Start a new Claude Code session** in that project. It starts SHM's service in the background and says so. The first
-   start takes some minutes, because it downloads two small models; `npx -y @saihm/shm@0.42.0 status` says when it answers.
+3. **Start a new Claude Code session** in that project.
 
 4. **Ask it something** from a terminal. It prints the notes that fit your question best.
 
    ```bash
-   npx -y @saihm/shm@0.42.0 recall "what did we decide about pricing?"
+   npx -y @saihm/shm@0.43.0 recall "what did we decide about pricing?"
    ```
 
 5. **Go on working in Claude Code.** From now on SHM looks for notes with each prompt, and brings up to two that fit it.
@@ -113,13 +118,14 @@ Good to know:
   as "Friday" can mean last Friday or next Friday, your agent gets up to four of them. When another passage of it answers a
   later question, that passage comes too.
 - **Notes by day and by month:** name a daily note by its date (`2026-12-03.md`) and a monthly one by its month
-  (`2026-12.md`), or begin each entry of a diary, a log or a table with its day (`3 Dec` or `2026-12-03`, or `24/12` in a
-  list of four entries or more). "What did we do on December 3?", "Thursday the 3rd", "yesterday" and "last week" in a
-  question then find it. "What happened in March?", "where did we go last month?" and "what did I do two weeks ago?" find
-  the notes of that time, when you ask for nothing else. If you name no year, or no month, SHM takes the nearest day. In a
-  diary of several years give each year a heading (`## 2026`), so that SHM knows which entry is of which. Where another
-  year's entry of that day holds more of your question's words, your agent gets both. If your diary is in several files,
-  name the year in your question: without it, files of other years can come instead of the nearest one.
+  (`2026-12.md`), or begin each entry of a diary, a log or a table with its day (`3 Dec` or `2026-12-03`, or `24/12`
+  in a list of four entries or more). Below a line with the month (`## December`) the number of the day is enough
+  (`3: rain`). "What did we do on December 3?", "Thursday the 3rd", "yesterday" and "last week" in a question then
+  find it. "What happened in March?", "where did we go last month?" and "what did I do two weeks ago?" find the notes
+  of that time, when you ask for nothing else. If you name no year, or no month, SHM takes the nearest day. In a diary
+  of several years give each year a heading (`## 2026`), so that SHM knows which entry is of which. Where another
+  year's entry of that day holds more of your question's words, your agent gets both, also from a diary in several
+  files.
 - **Long prompts, pasted errors and code:** in a prompt of several lines, or of more than 400 characters, SHM looks by
   your own words together first, so that the note fits what you name in one line and ask about in the next. Then it looks
   by your sentences one at a time, questions first, up to 16 of them from both ends; then by lines that name an error, by
@@ -168,8 +174,8 @@ If SHM is useful to you, here is how to help it reach more people:
 
 ## Set up SHM for Claude Code
 
-Below, `shm` stands for `npx -y @saihm/shm@0.42.0`. To type plain `shm`, install the package globally:
-`npm install -g @saihm/shm@0.42.0`.
+Below, `shm` stands for `npx -y @saihm/shm@0.43.0`. To type plain `shm`, install the package globally:
+`npm install -g @saihm/shm@0.43.0`.
 
 This release was tested on Linux. On Linux x64, the first `npx` command (or `npm install`) also downloads a GPU library
 of about 270 MB that SHM does not use, and on a network that blocks that download the install fails. To skip it, set
@@ -186,19 +192,20 @@ and what it did. It never touches your SAIHM identity or keys.
 Setup prints what it will do and asks before it writes (answer `y` to apply), unless you pass `--yes`; with no terminal
 to ask on, such as a script or an agent's shell, it stops and tells you to pass `--yes`. `--dry-run` writes nothing. A
 first run prints a few `note:` lines, then one line for each step (when setup asks, it shows them first as a plan, then
-again as done), then whether SHM's service answers. Without the notes and the plan, and with paths shortened, it looks
-like this:
+again as done), then it starts SHM's service, waits up to 15 seconds for it, and says whether it answers. Without the notes
+and the plan, and with paths shortened, it looks like this:
 
 ```text
 node …/bin/node: 24.13.1, meets the floor 24.13.1; the hook entries run it
 home ~/.local/share/shm: created (mode 0700, with its parent directories)
 store key ~/.local/share/shm/store.key: created (32 random bytes, mode 0600, never printed)
-copy ~/.local/share/shm/app/0.42.0: copied 810 files, 4964486 bytes, from …
+copy ~/.local/share/shm/app/0.43.0: copied 858 files, 5298909 bytes, from …
 config ~/.local/share/shm/config.json: created
-hook client ~/.local/share/shm/app/0.42.0/dist/host/cli.js: ran once from the copy: silent, exit 0
-link ~/.local/share/shm/app/current: leads to 0.42.0: SHM's hooks run that copy
-hooks ./.claude/settings.local.json: created; added entries for UserPromptSubmit, SessionStart (one line at a session start when the service isn't running)
-service: not answering on ~/.local/share/shm/service.sock; until it does, your prompts go on without notes (your next session or prompt starts it)
+hook client ~/.local/share/shm/app/0.43.0/dist/host/cli.js: ran once from the copy: silent, exit 0
+link ~/.local/share/shm/app/current: leads to 0.43.0: SHM's hooks run that copy
+hooks ./.claude/settings.local.json: created; added entries for UserPromptSubmit, SessionStart (what a session is told as it begins, and one line for you when the service isn't running), SubagentStart (what each of its helpers is told)
+service: starting; one moment
+service: still starting: a first start downloads the ranking models and can take some minutes; until it is up, your prompts go on without notes. To see how far it is: npx -y @saihm/shm@0.43.0 status
 SHM needs a SAIHM identity (any plan, the free one included). New to SAIHM? Start free: https://github.com/SAIHM-Admin/saihm-mcp-server-pro#start-free--one-command
 ```
 
@@ -215,29 +222,29 @@ has no memory folder yet, setup says so and names the folder it looked for, and 
 name a folder with `shm setup --notes <dir>`. SHM reads the `.md` files (in UTF-8) of up to 1 MiB directly inside that
 folder, except any `MEMORY.md` (Claude Code's own index, already in your agent's context), not its subfolders or links;
 in your own code, a read port of your own can supply notes in any other layout ([Your sources](#whats-inside)). A note
-whose file name holds a space reaches the prompt with the space replaced (`Release_train`). Setup refuses a notes folder
-that every local account may write.
+whose file name holds a space reaches the prompt with the space replaced (`Release_train`). One that your account may not
+read is left out, and `shm status` names it. Setup refuses a notes folder that every local account may write.
 
 ### One home, one notes folder
 
 One SHM home serves one notes folder, whichever way you spell its path. A project you set up with it while SHM's service
-runs gets its notes at once. After a change of the folder or of a setting, setup ends a service that SHM started, and your
-next session or prompt starts it with the change; one that you started you start again. To serve another folder, give it its
-own home: set `XDG_DATA_HOME` to another absolute directory for `shm setup`, `shm serve`, `shm status` and `shm recall`
+runs gets its notes at once. After a change of the folder or of a setting, setup starts a service anew that SHM started; one
+that you started you start again. To serve another folder, give it its own home: set `XDG_DATA_HOME` to another absolute directory for `shm setup`, `shm serve`, `shm status` and `shm recall`
 alike (or give `shm recall --socket <path>`). The recall tool, `shm mcp`, reads `XDG_DATA_HOME` from the environment
 Claude Code gives it; when `XDG_DATA_HOME` is set, the command `shm setup --mcp` prints sets it for the tool
 (`--env XDG_DATA_HOME=<dir>`).
 
 ### SHM's service
 
-SHM starts its service by itself. A Claude Code session or a prompt that finds it stopped starts it in the background, and
-your notes come with your prompts once it is up. It goes on when you close the terminal or Claude Code, ends after 12 hours
-without a prompt, and starts again with the next one. While it runs, it takes about 600 MB of memory.
+SHM starts its service by itself: at the end of `shm setup`, and whenever a Claude Code session, a prompt or a recall finds it
+stopped. It runs in the background, and your notes come with your prompts once it is up. It goes on when you close the
+terminal or Claude Code, ends after 12 hours without a prompt or a recall, and starts again with the next one. While it runs,
+it takes about 600 MB of memory.
 
 - `shm status` says whether it answers, which version runs, and who starts it. For a script that waits for it, `shm status
   --check` ends with exit code 1 until it answers.
-- `shm stop` ends it, also while it is still starting. Your prompts then go on without notes until your next session
-  starts it again.
+- `shm stop` ends it, also while it is still starting. Your prompts then go on without notes until your next session, `shm
+  start`, `shm recall` or `shm setup` starts it again.
 - What it says goes to `~/.local/share/shm/service.log`. If it can't start, your next session tells you what it said last.
   A new session tries again after 2 minutes; your prompts wait longer each time, up to an hour.
 - `shm setup --no-autostart` leaves starting it to you, for every project of SHM's home, and `--autostart` turns it on again.
@@ -256,11 +263,62 @@ client sets `SAIHM_TIER`, `SAIHM_PAYMENT_METHOD` or `SAIHM_SESSION_CACHE`, set t
 A first start can take a while: SHM's service fetches the SAIHM client on first use, and the ranking models download and
 load, before the socket listens. `shm status` then says `service: answering`, and until then `service: not answering`.
 
+### What a session starts with
+
+When a Claude Code session begins, and again after `/clear` and after a compaction, SHM tells it the corrections in your
+notes, one line each, the newest first: up to 4,000 bytes of them, then how many older ones there are, with the names of
+some. It also says how to ask SHM for more, and which recipe and workstream hold, where one was chosen. A session that you
+take up again is told all this anew, as it is then. Each helper (subagent) that a session starts is told the same, because
+it sees nothing of the session: a helper up to 2,000 bytes of corrections.
+
+A correction is a note that Claude Code saved as feedback (`type: feedback`), or one that says `kind: directive`. In a
+folder where `type: feedback` marks something else, such as what customers wrote, give those notes another type, or turn
+this off.
+
+One whose `status:` is a word for its end (`closed`, `superseded`, `expired`, `done` and the like), alone or with a day
+(`closed 2026-12-01`), is left out. A status that says neither this nor that the note holds, such as `paused`, is told with
+it. Of one that another note replaced, the newer note is told in its place, where the front matter of either says so: the
+newer one names the older under `supersedes:`, by the name of its file, or the older names the newer under `superseded_by:`.
+A newer one that is only a draft, or that has ended itself, replaces nothing: the older one is told then, with the name of
+the newer one beside it. What a correction says of a replacement in its own words is told as it stands. SHM reads all this
+from the notes' files, so it is there before its service is up.
+
+`shm setup --no-brief` turns this off for every project of SHM's home, and `--brief` turns it on again. `shm setup
+--helper-max-bytes <n>` gives helpers more or fewer bytes of corrections, up to 4,000, and 0 tells them nothing. Where you
+turned off both [prompt memories and guidance](#settings), SHM brings nothing to a session, and tells it nothing as it begins.
+
+### Recipes
+
+A recipe is a set of levers under one name. By default SHM works by `balanced`; another one suits another task:
+
+| Recipe | How SHM looks for your notes |
+|---|---|
+| `fast-and-lean` | The quickest answers in the fewest tokens: one comes with a prompt and three with a recall, with little of each, and no model judges the notes of a recall |
+| `balanced` | The usual one |
+| `deep-recall` | Looks further: it reads inside the texts, looks again with the words of what it found, follows what a note points to among your notes (`[[another-note]]`, `runbook.md`), and brings up to four notes with a prompt and ten with a recall |
+| `verbatim-archives` | For notes that hold conversations word for word: it always looks inside the texts, and rare words count for more |
+| `many-workstreams` | Notes that say `thread: <name>` stand together, and a recall says where each of these workstreams stands |
+| `compliance-first` | A recall says when each note last changed, and what it says it was made from |
+| `fleet` | The same, and what your notes are like as a whole |
+
+Tell your agent which one the work needs ("switch your memory to the Deep recall recipe"), or let it choose: it is told how
+when its session begins. It runs `shm recipe deep-recall`, which holds for its own session and its helpers from the next
+prompt on, and `shm recipe default` goes back. Nothing starts anew, and other sessions go on by their own. In a terminal of
+your own, `shm recipe <name> --all` switches every session that has chosen none. For one question, `shm recall --recipe
+<name>` does it, for a helper, too, and the recall tool takes a recipe with each call. `shm recipe` by itself says which one
+holds and lists them, and `--lever <name>=<value>` sets one lever by itself. `--workstream <name>` keeps to the notes of one
+workstream, those that say `thread: <name>` in their front matter: one name each, which may have blanks.
+
+`shm recall --as-of 2026-12-01 "<question>"` answers with what was known at the end of that day: only notes that are as old,
+by the date that a note gives (`date:`) or else by its file's last change. It names those that would have come but were
+written or changed later; what stood in them before isn't kept. Of a note that gives an older date, and whose file changed
+later, it says so: that one can say what was learned since.
+
 ### Start SHM's service yourself
 
 You can run it in a terminal with `shm serve`, and watch what it says: it is ready with its `serving on …` line, and Ctrl-C
-stops it. It takes the place of one that SHM started, and SHM starts none beside it. Without Claude Code, with the recall
-tool in Codex alone, nothing starts it for you.
+stops it. It takes the place of one that SHM started, and SHM starts none beside it. Where `CI` is set SHM starts none,
+and a command that runs in Claude Code's sandbox starts none either.
 
 Your system can start it when you log in, and again if it stops. Both examples run it through `npx`, so give `PATH` the
 folder that holds your Node.js 24 (`dirname "$(command -v npx)"` prints it). The SAIHM client finds your identity in its
@@ -275,7 +333,7 @@ Description=SHM: the right notes with each prompt
 
 [Service]
 Environment=PATH=%h/.nvm/versions/node/v24.13.1/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=/usr/bin/env npx -y @saihm/shm@0.42.0 serve
+ExecStart=/usr/bin/env npx -y @saihm/shm@0.43.0 serve
 Restart=on-failure
 RestartSec=30
 
@@ -294,7 +352,7 @@ in, then run `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/net.saihm.
   <key>Label</key><string>net.saihm.shm</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/usr/bin/env</string><string>npx</string><string>-y</string><string>@saihm/shm@0.42.0</string><string>serve</string>
+    <string>/usr/bin/env</string><string>npx</string><string>-y</string><string>@saihm/shm@0.43.0</string><string>serve</string>
   </array>
   <key>EnvironmentVariables</key>
   <dict><key>PATH</key><string>/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin</string></dict>
@@ -316,24 +374,33 @@ An SHM home of its own ([one home, one folder](#one-home-one-notes-folder)) need
 
 1. If you come from 0.41.0 or older, or start SHM's service yourself, stop it first: press Ctrl-C in its terminal, or run
    `systemctl --user stop shm.service`, or on macOS `launchctl bootout gui/$(id -u)/net.saihm.shm`.
-2. If you installed SHM globally, run `npm install -g @saihm/shm@0.42.0`. Then run `npx -y @saihm/shm@0.42.0 setup` in one
-   of your projects. It keeps your settings, and the hooks of every project of SHM's home run the new version from then on.
+2. If you installed SHM globally, run `npm install -g @saihm/shm@0.43.0`. Then run `npx -y @saihm/shm@0.43.0 setup` in one
+   of your projects, and answer `y`; an agent or a script, which has no terminal to answer in, adds `--yes`, or nothing is
+   written. It keeps your settings, and the hooks of every project of SHM's home run the new version from then on.
+   If you come from 0.42.0, run it once in each other project whose helpers (subagents) shall start with your corrections, too.
    If you come from 0.41.0 or older, run it in each project that uses SHM, this once: setup names the ones that are left.
    SHM's service then runs SAIHM's client 0.18.0: give your own SAIHM client that version too ([why](#on-the-free-plan)).
-3. Go on working: your next session or prompt starts the new version. If your system starts SHM's service, change the
+3. Go on working: setup has started the new version. A session that is open hears the corrections after its next `/clear` or
+   compaction, or when you take it up again. If your system starts SHM's service, change the
    version in its file, then run `systemctl --user daemon-reload` and `systemctl --user start shm.service`, or on macOS
    the `bootstrap` command above. If you made that file only to keep the service running, you can also do without it now:
    run `systemctl --user disable --now shm.service`, or on macOS the `bootout` command in step 1, and delete the file.
 4. If you added the recall tool to Claude Code with 0.41.0 or older, replace it in each project where you did, this once:
-   run `claude mcp remove --scope local shm`, then the command that `npx -y @saihm/shm@0.42.0 setup --mcp` prints.
+   run `claude mcp remove --scope local shm`, then the command that `npx -y @saihm/shm@0.43.0 setup --mcp` prints.
 
 For a project with an SHM home of its own, put its `XDG_DATA_HOME=<dir>` in front of each `npx` command.
 
+To go back to 0.42.0, run `shm setup --brief --helper-max-bytes default` first, because 0.42.0 refuses settings that it
+doesn't know, and after that its own setup. Where nobody can answer setup's questions, as when your agent runs it, add `--yes`
+to both.
+
 ### Settings
 
-Guidance before each tool call (the notes Claude Code saved as feedback) is off by default: `shm setup --guidance`
-turns it on for SHM's home, and `--no-guidance` turns it off again. Setup ends a service that SHM started, and your next
-session or prompt starts it with the change; one that you started you start again. Turned off and on again (guidance, or
+Guidance with each tool call (the corrections that fit it, in full) is off by default: `shm setup --guidance`
+turns it on for SHM's home, and `--no-guidance` turns it off again. Claude Code gives it to your agent together with the
+tool's result, so it counts from the next step on; [what a session starts with](#what-a-session-starts-with) is there before
+the first. Setup starts a service anew that SHM started, so that it
+works by the change; one that you started you start again. Turned off and on again (guidance, or
 prompt memories), SHM's entry gets back the matcher and timeout it last had, read from setup's newest backup of the settings
 file that held it; setup names that backup.
 
@@ -346,20 +413,22 @@ it starts. The byte cap counts the reply's own header and
 fences as well as the memories' text, so a small cap can leave room for none: `shm setup` says so, and so does `shm
 serve` when it starts, each with the cap that shows one memory cut to fit, reckoned for the largest note `shm serve`
 reads. `--no-prompt-memories` also removes SHM's UserPromptSubmit hook entry from the project and names
-any other project of the home that still holds one; `--prompt-memories` adds it back. The floor is the prompt's alone:
+any other project of the home that still holds one; `--prompt-memories` adds it back. Without them, and without guidance, a
+session isn't told its corrections as it begins, either. The floor is the prompt's alone:
 guidance keeps the production profile's. For one memory per prompt with room for a long excerpt:
 
 ```sh
 shm setup --prompt-max-items 1 --prompt-max-bytes 2048
 ```
 
-`shm recall "<question>"` asks SHM's service directly and prints an excerpt of each memory as a quoted line, under a line
-that marks memory text as untrusted data: the passage that answers your question, or else how the memory begins. Where
-your question can mean several entries of a note, up to four of them stand there, each on a line of its own.
+`shm recall "<question>"` asks SHM's service directly, starting it if need be, and prints an excerpt of each memory as a
+quoted line, under a line that marks memory text as untrusted data: the passage that answers your question, or else how
+the memory begins. Where your question can mean several entries of a note, up to four of them stand there, each on a line
+of its own.
 `shm setup --mcp` prints a `claude mcp add` command: run it to add SHM's on-demand recall tool to Claude Code. Setup never
 edits `.mcp.json`. In Codex, add the same tool with `codex mcp add shm` and all that stands behind `shm` in that command.
-Your agent can then ask for your notes there, while SHM's service runs; they come with your prompts by themselves only in
-Claude Code.
+Your agent can then ask for your notes there, and the tool starts SHM's service if it doesn't run; notes come with your prompts
+by themselves only in Claude Code.
 
 When it is ready, `shm serve` prints (paths shortened):
 
@@ -375,14 +444,16 @@ shm serve: memories before each prompt: on: at most 2 memories and 4096 bytes pe
 
 ```text
 node: 24.13.1 (meets the floor 24.13.1)
-shm: 0.42.0 (this command)
+shm: 0.43.0 (this command)
 SHM home: ~/.local/share/shm (present, mode 0700)
 store key: present (32 bytes, mode 0600)
 service: answering on ~/.local/share/shm/service.sock
-service version: 0.42.0
+service version: 0.43.0
 tier: PRO_FAST (as the service reports it)
 hook inputs: none since the service started (…)
-hooks: ./.claude/settings.local.json: 2 SHM entries
+recipe: Balanced (shm recipe says more)
+start of a session: it and its helpers are told the corrections in the notes, 4 now, and how to ask SHM
+hooks: ./.claude/settings.local.json: 3 SHM entries
 hooks: node …/bin/node (24.13.1, this Node) meets the floor 24.13.1
 ```
 
@@ -406,16 +477,19 @@ little to do with the question. Before a prompt, only notes above the relevance 
 
 | Command | What it does | Options |
 |---|---|---|
-| `shm setup` | Creates SHM's home, store key and config, and adds SHM's Claude Code hook entries to a project | `--project-dir <dir>`, `--yes`, `--dry-run`, `--notes <dir>`, `--guidance`, `--no-guidance`, `--prompt-max-items <n>`, `--prompt-max-bytes <n>`, `--prompt-floor=<score>`, `--prompt-memories`, `--no-prompt-memories`, `--autostart`, `--no-autostart`, `--mcp`, `--saihm-version <v>` |
+| `shm setup` | Creates SHM's home, store key and config, and adds SHM's Claude Code hook entries to a project | `--project-dir <dir>`, `--yes`, `--dry-run`, `--notes <dir>`, `--guidance`, `--no-guidance`, `--prompt-max-items <n>`, `--prompt-max-bytes <n>`, `--prompt-floor=<score>`, `--prompt-memories`, `--no-prompt-memories`, `--brief`, `--no-brief`, `--helper-max-bytes <n>`, `--autostart`, `--no-autostart`, `--mcp`, `--saihm-version <v>` |
 | `shm serve` | Runs SHM's service in this terminal, on the socket in SHM's home; Ctrl-C stops it | `--ends-when-idle <hours>` |
-| `shm stop` | Ends SHM's service, whoever started it; your next session starts it again | none |
-| `shm status` | Shows the Node version, SHM's home, the store key, SHM's service and your tier, and the project's hook entries | `--project-dir <dir>`, `--check` |
-| `shm recall "<question>"` | Recalls by meaning, from SHM's service | `--k N`, `--socket <path>`, `--json` |
+| `shm start` | Starts SHM's service in the background now, as a session does, and says whether it answers | none |
+| `shm stop` | Ends SHM's service, whoever started it; your next session starts it again, or `shm start` | none |
+| `shm status` | Shows the Node version, SHM's home, the store key, SHM's service and your tier, the recipe, and the project's hook entries | `--project-dir <dir>`, `--check` |
+| `shm recall "<question>"` | Recalls by meaning, from SHM's service | `--k N`, `--recipe <name>`, `--workstream <name>`, `--lever <name>=<value>`, `--as-of <date>`, `--socket <path>`, `--json` |
+| `shm recipe` | Says which [recipe](#recipes) holds, or switches to another | `<name>`, `default`, `--workstream <name>`, `--lever <name>=<value>`, `--all`, `--session <id>`, `--json` |
 | `shm mcp` | An MCP server with one tool, `shm_recall`, for recall by meaning; a host such as Claude Code starts it | none |
 | `shm --version` | Prints SHM's version | none |
 
-`shm <command> --help` prints a command's options. A seventh command, `shm hook`, is the hook client a coding host runs;
-it is silent by design and takes no `--help`. Setup's hook entries run the same client from SHM's copy.
+`shm <command> --help` prints a command's options. One more command, `shm hook`, is the hook client a coding host runs;
+it is silent by design and takes no `--help`. Setup's hook entries run the same client from SHM's copy. By hand it does nothing
+unless `CLAUDE_PROJECT_DIR` names the project it was set up for, as Claude Code does; `shm status` says how things stand.
 
 To remove SHM from a project, delete SHM's entries from the project's `.claude/settings.local.json`. Setup keeps a copy
 of each settings file it changes, as it was before, and keeps the file's mode, without write by group or others; the
@@ -431,7 +505,7 @@ other project gets its own, or the one you name with `--notes`.
 ### Quickstart
 
 Point SHM at a folder of Markdown notes and ask it for the most relevant ones. In your project, install the package
-(`npm install @saihm/shm@0.42.0`), put a few `.md` files in a `notes` folder, save this as `quickstart.mjs`, and run
+(`npm install @saihm/shm@0.43.0`), put a few `.md` files in a `notes` folder, save this as `quickstart.mjs`, and run
 `node quickstart.mjs` where your SAIHM client finds your identity (as for [SHM's service](#set-up-shm-for-claude-code)):
 
 ```js
@@ -539,6 +613,50 @@ set `SAIHM_ERASE_CONFIRM` to `0` for that SAIHM client (0.18.0 or later): SHM er
 SAIHM confirms that an original is gone, and with the setting on, SAIHM would ask before each of these erases.
 `connectSaihmStdio` shows no questions, so nothing is asked there.
 
+### Recipes and starts in a service of your own
+
+What SHM does for Claude Code, your own service can do with the same parts. This one answers by a recipe for each session, and
+tells a session the corrections in your notes as it begins:
+
+```js
+import { openMemorySession } from "@saihm/shm/session";
+import { MarkdownDirPort } from "@saihm/shm/adapter";
+import { LocalMiniLmEmbedder } from "@saihm/shm/embed";
+import { EncryptedIndexStore } from "@saihm/shm/store";
+import { productionSessionOptions } from "@saihm/shm/profile";
+import { connectSaihmStdio, McpSaihmClient } from "@saihm/shm/saihm";
+import { ResidentSession, ServiceHandlers, SessionRecipes } from "@saihm/shm/service";
+import { correctionsIn, correctionsText } from "@saihm/shm/host";
+
+const conn = await connectSaihmStdio({ command: "npx", args: ["-y", "@saihm/mcp-server-pro@0.18.0"] });
+const saihm = new McpSaihmClient({ endpoint: "saihm", tenantId: "my-agent", callTool: conn.callTool });
+
+const port = new MarkdownDirPort({ dir: "./notes" });
+const service = new ResidentSession({
+  open: () => openMemorySession({
+    entitlement: saihm, port, stampOf: port.stampOf, embedder: new LocalMiniLmEmbedder(),
+    store: new EncryptedIndexStore({ dir: "./.shm" }), ...productionSessionOptions(),
+  }),
+  freshness: () => port.freshness(),                                 // looked at before each request
+});
+await service.start();
+const recipes = new SessionRecipes({ file: "./.shm/recipes.json" });
+const shm = new ServiceHandlers(service, { recipes, stampOf: port.stampOf, bodyNow: port.bodyNow });
+
+console.log(correctionsText(correctionsIn("./notes"), "./notes"));               // as a session begins, or a helper
+recipes.choose("session-1", { recipe: "many-workstreams" });                     // from now on, for this session
+const q = "What did we decide about the launch?";
+console.log((await shm.recall({ q, text: true, session: "session-1" })).hits);
+console.log((await shm.recall({ q, text: true, recipe: "deep-recall" })).hits);  // for one question
+
+await service.close();
+await conn.close();
+```
+
+Before a prompt, a session's `proactiveInjector({ deriveCue: promptCues, levers: pathOf(recipes.inEffect(id).levers, "prompt") })`
+brings the memories by that session's recipe. `promptCues` (from `@saihm/shm/inject`) takes the question out of a prompt that
+also holds a pasted log, and `pathOf` comes from `@saihm/shm/service`.
+
 ### How access works
 
 Before a session opens, SHM confirms your SAIHM account, or your organization's, with SAIHM. Any plan opens it, the free plan included. An error or a timeout keeps the session closed, and nothing is locked, written or read until the check passes.
@@ -556,7 +674,7 @@ recall reads and temporary share grantees draw on it, with one tally per key, sh
 **Run your own SAIHM client at the same version as SHM's service.** Two SAIHM clients on one key are supported when
 both run the same version: 0.18.0 unless you choose another with `shm setup --saihm-version <version>`, which a later
 `shm setup` keeps. (A setup of SHM 0.40.0 or 0.41.0 wrote its own default, 0.16.0 or 0.17.0; the next `shm setup`
-moves that to 0.18.0.) SHM's service starts its client as `npx -y @saihm/mcp-server-pro@<version>`; give your own
+moves that to 0.18.0.) SHM's service starts its client as `npx -y @saihm/mcp-server-pro@<version>` does; give your own
 client's command the same version after the `@`. A client before 0.16.0 on the same key is safe beside it, but re-fetches every memory after each start of
 SHM's service. On the free plan, those reads come from the allowance. Such a client also writes its own unencrypted copy
 of the recall cache, which a later client deletes each time it starts.
@@ -613,7 +731,7 @@ In your own code:
 - **Encryption at rest.** The index and any persisted memory bodies are encrypted with AES-256-GCM under a key you hold.
 - **Your sources.** SHM ranks whatever its read port supplies: a folder of Markdown (`MarkdownDirPort`), your own adapter over another store, or several sources federated together (`FederatedReadPort`). Through `McpSaihmClient` it reads SAIHM polymorphic cells: recall by query and cells shared with you, along with your account status and the version listing. SAIHM's published client offers no label index to rank from, so to rank your SAIHM cells, give SHM a read port of your own over them ([example](#your-own-source-of-memories)). A derived-knowledge store (`derivedStore`) needs a port that also lists that index: it reads the index to save, check and erase what SHM derives, so `McpSaihmClient` alone cannot hold it.
 - **Setup and on-demand recall.** `shm setup` wires SHM into a Claude Code project in one command, and `shm recall "<question>"` and an MCP tool give you or your agents recall by meaning whenever they ask for it ([Set up SHM for Claude Code](#set-up-shm-for-claude-code)).
-- **A catalog of levers.** `@saihm/shm/levers.json` lists the tuning levers you or your agents can change in your own code, each with its default, its allowed values and what it trades, plus named recipes.
+- **A catalog of levers.** `@saihm/shm/levers.json` lists the tuning levers you or your agents can change in your own code, each with its default, its allowed values and what it trades, plus named recipes: in Node.js, `import levers from "@saihm/shm/levers.json" with { type: "json" }`.
 - **Resident service.** The parts SHM's service is built from, `ResidentSession` and `serveHttp`, keep the index warm in a service of your own, and host hooks (`HostHookAdapter`) bring relevant memories into a coding session; `serveHttp` serves them on `POST /hook`. A hook client of your own can send two headers there, so that the route times its reply as it does for SHM's own hook client. `x-shm-hook-sent-at` gives the time the client started the exchange, in milliseconds since 1970 on the same machine's clock, and `x-shm-hook-timeout-ms` gives the client's own limit, in milliseconds. Give `serveHttp` a `socketPath`: without one it listens on TCP with no login, so any process on the machine can read memory text.
 - **Hook budget.** A hook turn adds up to 4 KB (4,096 bytes) by default, the budget SHM's service uses, and up to 1 KB more for what the shown part of a long memory stands below and for its other entries that the question can mean; a longer memory arrives cut short, with its beginning and the passage that answers the question, followed by its full size and its id (in SHM's service, the note's file name without `.md`); for a memory longer than 4,194,304 characters, the size is a lower bound ("at least N bytes"). In your own code, you or your agents can pass a larger `maxBytes` in `HostHookAdapter`'s `turn` and `action` options, up to 5,120 bytes (a larger value, `Infinity` included, means 5,120). A `maxBytes` of your own counts for all of it, unless you set `moreBytes`, too.
 

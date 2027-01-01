@@ -27,25 +27,50 @@ export interface LeverStackDeps {
   readonly passages?: PassageSource;
 }
 
+export interface PathLevers extends LeverProfile {
+  readonly rerank?: boolean;
+  readonly rare?: boolean;
+  readonly insidePool?: number;
+  readonly queryExpansionBeside?: boolean;
+  readonly poolAtMost?: number;
+  readonly everywhere?: boolean;
+}
+
+function rareFirst(base: RankRetriever): RankRetriever {
+  const by = <O extends object>(opts: O | undefined): O => ({ ...opts, rare: true }) as unknown as O;
+  return {
+    select: (q, opts) => base.select(q, by(opts)),
+    ...(base.selectScored === undefined ? {} : { selectScored: (q, opts) => base.selectScored!(q, by(opts)) }),
+    ...(base.selectDetailed === undefined ? {} : { selectDetailed: (q, opts) => base.selectDetailed!(q, by(opts)) }),
+    ...(base.things === undefined ? {} : { things: (words, opts) => base.things!(words, opts) }),
+    ...(base.inside === undefined ? {} : { inside: (q, opts) => base.inside!(q, opts) }),
+  };
+}
+
 export interface LeverStack {
   readonly retriever: RankRetriever;
   readonly rerankRetriever: RerankingRankRetriever | undefined;
   readonly threadRetriever: ThreadLifecycleRankRetriever | undefined;
 }
 
-export function composeLeverStack(deps: LeverStackDeps, profile: LeverProfile): LeverStack {
-  let retriever: RankRetriever = deps.base;
+export function composeLeverStack(deps: LeverStackDeps, profile: PathLevers): LeverStack {
+  let retriever: RankRetriever = profile.rare === true ? rareFirst(deps.base) : deps.base;
+  const reranker = profile.rerank === false ? undefined : deps.reranker;
 
   if (profile.queryExpansion) {
-    const qe: { prfN?: number; prfM?: number } = {};
+    const qe: { prfN?: number; prfM?: number; beside?: boolean } = {};
+    if (profile.queryExpansionBeside !== undefined) qe.beside = profile.queryExpansionBeside;
     if (profile.queryExpansionN !== undefined) qe.prfN = profile.queryExpansionN;
     if (profile.queryExpansionM !== undefined) qe.prfM = profile.queryExpansionM;
     retriever = new PseudoRelevanceExpander(retriever, deps.labelOf, qe);
   }
 
   let rerankRetriever: RerankingRankRetriever | undefined;
-  if (deps.reranker) {
-    const rr: { rerankK?: number; textOf?: PoolTextSource; passages?: PassageSource; onFallback?: (err: unknown) => void } = {};
+  if (reranker) {
+    const rr: { rerankK?: number; textOf?: PoolTextSource; passages?: PassageSource; onFallback?: (err: unknown) => void; insidePool?: number; everywhere?: boolean; poolAtMost?: number } = {};
+    if (profile.poolAtMost !== undefined) rr.poolAtMost = profile.poolAtMost;
+    if (profile.insidePool !== undefined) rr.insidePool = profile.insidePool;
+    if (profile.everywhere !== undefined) rr.everywhere = profile.everywhere;
     if (deps.passages !== undefined) rr.passages = deps.passages;
     if (profile.rerankK !== undefined) rr.rerankK = profile.rerankK;
     if (deps.onRerankFallback !== undefined) rr.onFallback = deps.onRerankFallback;
@@ -73,7 +98,7 @@ export function composeLeverStack(deps: LeverStackDeps, profile: LeverProfile): 
         return m;
       };
     }
-    rerankRetriever = new RerankingRankRetriever(retriever, deps.reranker, deps.labelOf, rr);
+    rerankRetriever = new RerankingRankRetriever(retriever, reranker, deps.labelOf, rr);
     retriever = rerankRetriever;
   }
 
@@ -88,7 +113,7 @@ export function composeLeverStack(deps: LeverStackDeps, profile: LeverProfile): 
     assertThreadPoolWithinRerank({
       rerankK: profile.rerankK,
       threadPoolK: profile.threadPoolK,
-      hasReranker: deps.reranker !== undefined,
+      hasReranker: reranker !== undefined,
       allowWider: profile.allowThreadPoolWiderThanRerank,
     });
     const tc: { poolK?: number; maxThreadGroup?: number; join?: boolean; demote?: DemoteMode } = {};

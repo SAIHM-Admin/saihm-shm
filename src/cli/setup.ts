@@ -4,6 +4,7 @@ import { closeSync, constants, fchmodSync, fsyncSync, lstatSync, openSync, readF
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { HELPER_TOLD_BYTES, MOST_TOLD_BYTES } from "../host/session_start_event.js";
 import { MAX_HOST_ITEMS, MAX_HOST_MAX_BYTES, MIN_HOST_HEAD_BYTES } from "../host/adapter.js";
 import { sessionsUnder } from "../host/sessions.js";
 import { socketPathProblem } from "../host/socket_path.js";
@@ -71,6 +72,7 @@ import {
 import { hasOwnSetup, repositoryOf, servesFolder } from "./places.js";
 import { homeBefore, publishedAs } from "../host/down_notice.js";
 import { wanted } from "../host/start_service.js";
+import { startAndWait, type Began, type WaitDeps } from "./start.js";
 import { pathToFileURL } from "node:url";
 import { VERSION_UNSAID, probeService, thisVersion, unitNotes } from "./status.js";
 
@@ -90,8 +92,12 @@ export const SETUP_USAGE = [
   "  --guidance             before each tool call, bring standing guidance from the notes (off unless given once;",
   "                         recorded in config.json for every project of this SHM home)",
   "  --no-guidance          turn guidance off again (SHM's own PreToolUse hook entry is removed)",
-  "  --no-autostart         start SHM's service yourself: a session or a prompt that finds it stopped doesn't start it",
+  "  --no-autostart         start SHM's service yourself: SHM doesn't start it by itself",
   "                         (recorded in config.json for every project of this SHM home; --autostart turns it on again)",
+  "  --no-brief             tell a session and its helpers nothing as they begin: else they get the corrections in the",
+  "                         notes, a line each, and how to ask SHM (recorded in the same way; --brief turns it on again)",
+  `  --helper-max-bytes <n> so many bytes of corrections each helper is told, 0 to ${MOST_TOLD_BYTES} (default ${HELPER_TOLD_BYTES}; 0 tells it nothing;`,
+  "                         recorded in the same way)",
   `  --prompt-max-items <n> the most memories added to each prompt, 1 to ${MAX_HOST_ITEMS} (default ${PROMPT_DEFAULTS.maxItems})`,
   `  --prompt-max-bytes <n> the most bytes they add to each prompt, 1 to ${MAX_HOST_MAX_BYTES} (default ${PROMPT_DEFAULTS.maxBytes}, and ${PROMPT_DEFAULTS.maxBytes + PROMPT_DEFAULTS.moreBytes}`,
   "                         with headings and other entries of a long note), the reply's own header and fences",
@@ -116,6 +122,8 @@ export interface SetupOptions {
   readonly saihmVersion?: string;
   readonly guidance?: boolean;
   readonly autostart?: boolean;
+  readonly brief?: boolean;
+  readonly helperMaxBytes?: number | null;
   readonly prompt?: PromptSettingsChange;
 }
 
@@ -133,7 +141,7 @@ function promptFlagValue(v: string, field: "maxItems" | "maxBytes" | "relevanceF
 
 export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
   let values: {
-    "project-dir"?: string; yes?: boolean; "dry-run"?: boolean; notes?: string; mcp?: boolean; "saihm-version"?: string; guidance?: boolean; "no-guidance"?: boolean; autostart?: boolean; "no-autostart"?: boolean;
+    "project-dir"?: string; yes?: boolean; "dry-run"?: boolean; notes?: string; mcp?: boolean; "saihm-version"?: string; guidance?: boolean; "no-guidance"?: boolean; autostart?: boolean; "no-autostart"?: boolean; brief?: boolean; "no-brief"?: boolean; "helper-max-bytes"?: string;
     "prompt-memories"?: boolean; "no-prompt-memories"?: boolean; "prompt-max-items"?: string; "prompt-max-bytes"?: string; "prompt-floor"?: string; help?: boolean;
   };
   try {
@@ -150,6 +158,9 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
         "no-guidance": { type: "boolean" },
         autostart: { type: "boolean" },
         "no-autostart": { type: "boolean" },
+        brief: { type: "boolean" },
+        "no-brief": { type: "boolean" },
+        "helper-max-bytes": { type: "string" },
         "prompt-memories": { type: "boolean" },
         "no-prompt-memories": { type: "boolean" },
         "prompt-max-items": { type: "string" },
@@ -169,7 +180,10 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
   if (sv !== undefined && !isClientVersion(sv)) return { ok: false, message: "--saihm-version needs a version such as 0.18.0" };
   if (values.guidance === true && values["no-guidance"] === true) return { ok: false, message: "--guidance and --no-guidance cannot both be given" };
   if (values.autostart === true && values["no-autostart"] === true) return { ok: false, message: "--autostart and --no-autostart cannot both be given" };
+  if (values.brief === true && values["no-brief"] === true) return { ok: false, message: "--brief and --no-brief cannot both be given" };
   if (values["prompt-memories"] === true && values["no-prompt-memories"] === true) return { ok: false, message: "--prompt-memories and --no-prompt-memories cannot both be given" };
+  const helper = values["helper-max-bytes"], helperMaxBytes = helper === undefined ? undefined : helper === "default" ? null : /^[0-9]{1,5}$/.test(helper) ? Number(helper) : NaN;
+  if (helperMaxBytes !== undefined && helperMaxBytes !== null && !(helperMaxBytes <= MOST_TOLD_BYTES)) return { ok: false, message: `--helper-max-bytes needs a whole number from 0 to ${MOST_TOLD_BYTES}, or default` };
   const prompt: { -readonly [K in keyof PromptSettingsChange]: PromptSettingsChange[K] } = {};
   if (values["prompt-memories"] === true) prompt.enabled = true;
   if (values["no-prompt-memories"] === true) prompt.enabled = false;
@@ -198,6 +212,8 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
       ...(sv !== undefined ? { saihmVersion: sv } : {}),
       ...(values.guidance === true ? { guidance: true } : values["no-guidance"] === true ? { guidance: false } : {}),
       ...(values.autostart === true ? { autostart: true } : values["no-autostart"] === true ? { autostart: false } : {}),
+      ...(values.brief === true ? { brief: true } : values["no-brief"] === true ? { brief: false } : {}),
+      ...(helperMaxBytes !== undefined ? { helperMaxBytes } : {}),
       ...(Object.keys(prompt).length > 0 ? { prompt } : {}),
     },
   };
@@ -213,6 +229,7 @@ export interface SetupBase {
   readonly packageRoot: string;
   readonly packageVersion: string;
   readonly published?: boolean;
+  readonly start?: (socket: string, deps: WaitDeps) => Promise<Began>;
   readonly uid?: number | undefined;
   readonly now: string;
 }
@@ -539,7 +556,7 @@ function sameClaudeFolder(cf: NonNullable<SetupFacts["claudeFolders"]>): boolean
   return resolve(cf.recorded) === cf.current;
 }
 
-export type HookEvent = "UserPromptSubmit" | "PreToolUse" | "SessionStart";
+export type HookEvent = "UserPromptSubmit" | "PreToolUse" | "SessionStart" | "SubagentStart";
 
 export interface HookEntry {
   readonly event: HookEvent;
@@ -584,7 +601,7 @@ const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v ===
 
 const matcherOf = (group: Record<string, unknown>): string | null | undefined => (!("matcher" in group) ? undefined : typeof group["matcher"] === "string" ? group["matcher"] : null);
 
-const SHM_EVENTS: readonly HookEvent[] = ["UserPromptSubmit", "PreToolUse", "SessionStart"];
+const SHM_EVENTS: readonly HookEvent[] = ["UserPromptSubmit", "PreToolUse", "SessionStart", "SubagentStart"];
 
 export function mergeHookEntries(
   text: string | undefined,
@@ -1063,8 +1080,8 @@ export function planSetup(env: SetupEnv): SetupPlan {
   const autostart = env.options.autostart ?? existing?.autostart !== false;
   notes.push(
     autostart && env.published === true
-      ? "service: starts by itself with a session or a prompt that finds it stopped, and ends after 12 hours without one (shm setup --no-autostart leaves both to you)"
-      : "service: start it yourself, with shm serve (shm setup --autostart lets a session or a prompt start it)",
+      ? "service: starts now, and later by itself with a session, a prompt or a recall that finds it stopped; it ends after 12 hours without one (shm setup --no-autostart leaves both to you)"
+      : "service: start it yourself, with shm serve (shm setup --autostart lets SHM start it)",
   );
   const recordedPrompt = existing?.prompt;
   const prompt = resolvePromptSettings(recordedPrompt, env.options.prompt);
@@ -1073,6 +1090,17 @@ export function planSetup(env: SetupEnv): SetupPlan {
     promptNow.enabled
       ? `prompt memories: ${describePromptInEffect(promptNow)} (shm setup --prompt-max-items, --prompt-max-bytes or --prompt-floor changes them; --no-prompt-memories turns them off)`
       : "prompt memories: off: nothing is added to a prompt, and SHM's UserPromptSubmit hook entry is removed (shm setup --prompt-memories turns them on and adds it again)",
+  );
+  const brings = promptNow.enabled || guidance, brief = env.options.brief ?? existing?.brief !== false;
+  const helperMaxBytes = env.options.helperMaxBytes === undefined ? existing?.helperMaxBytes : (env.options.helperMaxBytes ?? undefined), helpersToo = brings && brief && helperMaxBytes !== 0;
+  notes.push(
+    !brief
+      ? "start of a session: nothing is told (shm setup --brief turns it on: the corrections in the notes, and how to ask SHM)"
+      : !brings
+        ? "start of a session: nothing is told while SHM brings nothing to a session, neither with its prompts nor with its tool calls (shm setup --prompt-memories or --guidance)"
+        : helpersToo
+          ? `start of a session: it and each of its helpers are told the corrections in the notes, a line each, and how to ask SHM, a helper at most ${helperMaxBytes ?? HELPER_TOLD_BYTES} bytes of corrections (shm setup --helper-max-bytes changes that, and --no-brief turns all of it off)`
+          : "start of a session: it is told the corrections in the notes, a line each, and how to ask SHM, and its helpers nothing (shm setup --helper-max-bytes default turns it on for them, and --no-brief turns it off for both)",
   );
   const room = promptRoomNote(promptNow, notesThisRun ?? existing?.notes ?? null);
   if (room !== undefined) notes.push(`prompt memories: ${room}`);
@@ -1097,7 +1125,7 @@ export function planSetup(env: SetupEnv): SetupPlan {
   }
   if (projectReal !== undefined && sock === undefined && isAbsolute(t.home.socket)) {
     const kept = existing !== undefined && gone.size > 0 ? { ...existing, projects: existing.projects.filter((p) => !gone.has(p)), ...(left ? { notes: null } : {}) } : existing;
-    const next = mergeConfig(kept, { version: env.packageVersion, socket: t.home.socket, project: projectReal, claudeConfigDir: claudeDir, saihmVersion, guidance, autostart, ...(prompt !== undefined ? { prompt } : {}), ...(notesThisRun !== undefined ? { notes: notesThisRun } : {}) });
+    const next = mergeConfig(kept, { version: env.packageVersion, socket: t.home.socket, project: projectReal, claudeConfigDir: claudeDir, saihmVersion, guidance, autostart, brief, ...(helperMaxBytes !== undefined ? { helperMaxBytes } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(notesThisRun !== undefined ? { notes: notesThisRun } : {}) });
     if (config.kind === "absent") steps.push({ kind: "config", path: t.home.config, status: "create", config: next, expected: null });
     else if (existing !== undefined && configText !== null) steps.push({ kind: "config", path: t.home.config, status: sameConfig(existing, next) ? "unchanged" : "update", config: next, expected: configText });
     if (existing !== undefined && existing.notes !== null && next.notes !== existing.notes) notes.push(`notes: the folder of this SHM home changes; ${WHEN_IT_STARTS}`);
@@ -1135,12 +1163,13 @@ export function planSetup(env: SetupEnv): SetupPlan {
     const entries: HookEntry[] = [
       ...(promptNow.enabled ? [last("UserPromptSubmit", undefined)] : []),
       ...(guidance ? [last("PreToolUse", "*")] : []),
-      ...(env.options.sessionStart && (promptNow.enabled || guidance) ? [{ event: "SessionStart" as const, command: `${command} --say-when-down`, timeout: HOOK_TIMEOUT_SECONDS }] : []),
+      ...(env.options.sessionStart && brings ? [{ event: "SessionStart" as const, command: `${command} --say-when-down`, timeout: HOOK_TIMEOUT_SECONDS }] : []),
+      ...(env.options.sessionStart && helpersToo ? [{ event: "SubagentStart" as const, command, timeout: HOOK_TIMEOUT_SECONDS }] : []),
     ];
     const ids = f.sockets;
     const identity = (s: string): string => (ids !== undefined && Object.prototype.hasOwnProperty.call(ids, s) ? ids[s]! : socketIdentity(s, () => undefined));
     const own = { project: projectReal, socket: t.home.socket, sameSocket: sameSocketAs(t.home.socket, identity), command, ...(f.goneProjects !== undefined ? { goneProjects: f.goneProjects } : {}) };
-    const drop: HookEvent[] = [...(promptNow.enabled ? [] : ["UserPromptSubmit" as const]), ...(guidance ? [] : ["PreToolUse" as const]), ...(promptNow.enabled || guidance ? [] : ["SessionStart" as const])];
+    const drop: HookEvent[] = [...(promptNow.enabled ? [] : ["UserPromptSubmit" as const]), ...(guidance ? [] : ["PreToolUse" as const]), ...(brings ? [] : ["SessionStart" as const]), ...(helpersToo ? [] : ["SubagentStart" as const])];
     const merged = mergeHookEntries(settingsText, entries, own, drop);
     if (!merged.ok) refusals.push(`${settingsShown} ${shown(merged.reason)}; refusing to guess; nothing was changed`);
     else {
@@ -1148,7 +1177,7 @@ export function planSetup(env: SetupEnv): SetupPlan {
       if (status !== "unchanged" || linkStatus !== "unchanged") steps.push({ kind: "verify", nodePath: env.nodePath, client: join(t.app, "dist", "host", "cli.js"), project: projectReal, socket: t.home.socket });
       steps.push({ kind: "current", path: t.current, status: linkStatus, to: env.packageVersion, ...(link.kind === "link" && linkStatus === "update" ? { was: link.to } : {}) });
       const restored = entries.flatMap((e) => {
-        const from = e.event !== "SessionStart" && merged.added.includes(e.event) ? f.lastEntries?.[e.event]?.backup : undefined;
+        const from = e.event !== "SessionStart" && e.event !== "SubagentStart" && merged.added.includes(e.event) ? f.lastEntries?.[e.event]?.backup : undefined;
         return from !== undefined ? [{ event: e.event, ...(e.matcher !== undefined ? { matcher: e.matcher } : {}), timeout: e.timeout, backup: from }] : [];
       });
       steps.push({
@@ -1208,6 +1237,8 @@ function copyVerdict(c: RemovedCopy): CopyVerdict {
   const names = [...new Set(c.matcher!.split("|"))].filter((n) => !kept.has(n));
   return names.length === 0 ? { kind: "covered" } : { kind: "names", names };
 }
+
+const ADDED_FOR: Partial<Record<HookEvent, string>> = { SessionStart: "what a session is told as it begins, and one line for you when the service isn't running", SubagentStart: "what each of its helpers is told" };
 
 const matcherShown = (m: string | null | undefined): string => (m === undefined ? "no matcher" : m === null ? "a matcher that is not text" : `matcher ${shownJson(m)}`);
 
@@ -1277,11 +1308,11 @@ export function renderStep(s: SetupStep, done: boolean): string {
           ? `, under matcher ${s.removedMatchers.map((m) => shownJson(m)).join(", ")} (setup keeps one per event, the first, with its matcher; widen that matcher to run SHM before more tools)`
           : " (setup keeps one per event, the first)");
       const parts = [
-        ...(s.added.length > 0 ? [`${w("would add", "added")} entries for ${s.added.map((e) => (e === "SessionStart" ? "SessionStart (one line at a session start when the service isn't running)" : e)).join(", ")}`] : []),
+        ...(s.added.length > 0 ? [`${w("would add", "added")} entries for ${s.added.map((e) => (ADDED_FOR[e] === undefined ? e : `${e} (${ADDED_FOR[e]})`)).join(", ")}`] : []),
         ...(s.restored ?? []).map((r) => `${r.event} as SHM's entry there last was: ${matcherShown(r.matcher)}, timeout ${r.timeout} (read from the backup ${shown(r.backup)})`),
         ...(s.replaced.length > 0 ? [`${w("would replace", "replaced")} ${s.replaced.length} SHM ${s.replaced.length === 1 ? "entry" : "entries"} (${[...new Set(s.replaced)].map(shown).join("; ")}; matcher and timeout kept)`] : []),
         ...(s.removals !== undefined ? removalPhrases(s.removals, w) : s.removed > 0 ? [legacyRemoval()] : []),
-        ...s.dropped.map((e) => `${w("would remove", "removed")} SHM's entry for ${e} (${e === "SessionStart" ? "SHM brings nothing to a session while memories before prompts and guidance are off" : e === "UserPromptSubmit" ? "memories before prompts are off; shm setup --prompt-memories turns them on" : "guidance before tool calls is off; shm setup --guidance turns it on"})`),
+        ...s.dropped.map((e) => `${w("would remove", "removed")} SHM's entry for ${e} (${e === "SessionStart" ? "SHM brings nothing to a session while memories before prompts and guidance are off" : e === "SubagentStart" ? "a session's helpers are told nothing as they begin" : e === "UserPromptSubmit" ? "memories before prompts are off; shm setup --prompt-memories turns them on" : "guidance before tool calls is off; shm setup --guidance turns it on"})`),
       ];
       if (s.status === "create") return `hooks ${shown(s.path)}: ${w("would create", "created")}; ${parts.join("; ")}`;
       const rewrite =
@@ -1608,22 +1639,29 @@ export async function runSetup(argv: readonly string[], ioIn: SetupIo, base: Set
   return 0;
 }
 
-const WHEN_IT_STARTS = "SHM's service reads this when it starts: one that SHM started ends now, and your next session or prompt starts it with the change; restart one that you started";
+const WHEN_IT_STARTS = "SHM's service reads this when it starts: one that SHM started starts anew now; restart one that you started";
 function worksOtherwise(plan: SetupPlan): boolean {
   const step = plan.steps.find((s) => s.kind === "config"), was = step?.kind === "config" && step.status === "update" && step.expected !== null ? parseConfig(step.expected) : undefined;
   return was?.ok === true && step?.kind === "config" && !worksAlike(was.config, step.config);
 }
 
-async function reportService(io: SetupIo, socket: string, recallToolToo: boolean, { packageVersion: version, homeDir, uid, published }: SetupBase, otherwise = false): Promise<void> {
+async function reportService(io: SetupIo, socket: string, recallToolToo: boolean, { packageVersion: version, homeDir, uid, published, start = startAndWait }: SetupBase, otherwise = false): Promise<void> {
   const running = await probeService(socket);
   const ended = running.answering && running.itself === true && (running.version !== version || otherwise) && ["ended", "none"].includes(await (await import("./stop.js")).endService(socket, true));
   if (ended) io.out(running.version !== version ? `service: the one of version ${running.version ?? VERSION_UNSAID} has ended, so that ${version} can start` : "service: it has ended, so that it can start with the change");
-  const p = ended ? await probeService(socket, 500) : running, config = readConfigFile(join(dirname(socket), "config.json"), uid), autostart = published === true && config.state === "ok" && config.config.autostart !== false;
-  const runs = p.answering && p.version !== version ? `; its version: ${p.version ?? VERSION_UNSAID}; to use ${version}, stop it, then run: ${shown(thisVersion(version, socket, homeDir, "serve"))}` : "";
-  if (autostart && !p.answering) wanted(dirname(socket));
+  const now = ended ? await probeService(socket, 500) : running, config = readConfigFile(join(dirname(socket), "config.json"), uid), autostart = published === true && config.state === "ok" && config.config.autostart !== false;
   for (const line of unitNotes(homeDir, version, autostart)) io.out(line);
   if (recallToolToo) io.out(recallToolUpdate(shown(thisVersion(version, socket, homeDir, "setup --mcp"))));
-  io.out(p.answering ? `service: answering on ${shown(socket)}${runs}` : `service: not answering on ${shown(socket)}; until it does, your prompts go on without notes (${autostart ? "your next session or prompt starts it" : `${shown(homeBefore(socket, homeDir))}shm serve starts it`})`);
+  if (autostart && !now.answering) wanted(dirname(socket));
+  const began = autostart && !now.answering && !now.reason.startsWith("no answer") ? await start(socket, { onStart: () => io.out("service: starting; one moment") }) : undefined;
+  const p = began?.kind === "up" ? await probeService(socket) : now;
+  const runs = p.answering && p.version !== version ? `; its version: ${p.version ?? VERSION_UNSAID}; to use ${version}, stop it, then run: ${shown(thisVersion(version, socket, homeDir, "serve"))}` : "";
+  io.out(
+    p.answering ? `service: answering on ${shown(socket)}${runs}`
+    : began?.kind === "starts" ? `service: still starting: a first start downloads the ranking models and can take some minutes; until it is up, your prompts go on without notes. To see how far it is: ${shown(thisVersion(version, socket, homeDir, "status"))}`
+    : began?.kind === "ended" ? `service: it was started and has ended, so your prompts go on without notes; your next session tries again.${shown(began.says)}`
+    : `service: not answering on ${shown(socket)}; until it does, your prompts go on without notes (${autostart ? "your next session or prompt starts it" : `${shown(homeBefore(socket, homeDir))}shm serve starts it`})`,
+  );
   if (p.answering && p.itself === true && !autostart) io.out("service: SHM started this one; it goes on until shm stop, or until 12 hours without a prompt");
-  if (!p.answering) io.out(`SHM needs a SAIHM identity (any plan, the free one included). ${START_FREE}`);
+  if (!p.answering && !(began?.kind === "ended" && began.says.includes(START_FREE))) io.out(`SHM needs a SAIHM identity (any plan, the free one included). ${START_FREE}`);
 }

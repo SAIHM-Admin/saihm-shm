@@ -491,3 +491,35 @@ export function parseShmHookCommand(command: string): ShmHookCommand | undefined
   if (values.port !== undefined && values.socket === undefined) return { node, client, project, port: values.port };
   return undefined;
 }
+
+export function readStoreKey(path: string, uid: number | undefined): { readonly key: Buffer } | { readonly problem: string } {
+  const before = storeKeyProblem(pathFact(path), uid);
+  if (before !== undefined) return { problem: before };
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  } catch (e) {
+    return { problem: `the store key could not be opened (${(e as NodeJS.ErrnoException).code ?? "error"})` };
+  }
+  try {
+    const st = fstatSync(fd);
+    const now = storeKeyProblem(st.isFile() ? { kind: "file", mode: st.mode, uid: st.uid, size: st.size } : { kind: "other" }, uid);
+    if (now !== undefined) return { problem: now };
+    const key = Buffer.alloc(STORE_KEY_BYTES);
+    let got = 0;
+    while (got < STORE_KEY_BYTES) {
+      const n = readSync(fd, key, got, STORE_KEY_BYTES - got, got);
+      if (n === 0) break;
+      got += n;
+    }
+    if (got !== STORE_KEY_BYTES) {
+      key.fill(0);
+      return { problem: "the store key changed while it was read" };
+    }
+    return { key };
+  } catch (e) {
+    return { problem: `the store key could not be read (${(e as NodeJS.ErrnoException).code ?? "error"})` };
+  } finally {
+    closeSync(fd);
+  }
+}

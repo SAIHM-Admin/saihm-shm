@@ -42,7 +42,7 @@ export async function runStop(argv: readonly string[], ioIn: Pick<CliIo, "out" |
   if (argv.length > 0) return io.err("shm stop: takes no arguments"), io.err(STOP_USAGE), 2;
   const problem = nodeVersionProblem(env.nodeVersion);
   if (problem !== undefined) return io.err(`shm stop: ${problem}`), 1;
-  const paths = homePaths(shmHome(env)), its = printable(paths.socket), again = saidNo(paths.home) ? "shm serve starts it again" : "your next Claude Code session starts it again, or shm serve";
+  const paths = homePaths(shmHome(env)), its = printable(paths.socket), again = saidNo(paths.home) ? "shm serve starts it again" : "your next Claude Code session starts it again, or shm start";
   const came = await endService(paths.socket);
   if (came === "unasked") return io.err(`shm stop: the service on ${its} is of version 0.41.0 or older: press Ctrl-C in its terminal, or end it where your system starts it`), 1;
   if (came === "runs on") return io.err(`shm stop: the service on ${its} was asked to stop and still answers; try again in a moment`), 1;

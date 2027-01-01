@@ -1,3 +1,5 @@
+import { SERVICE_LEVERS, SERVICE_RECIPES, type ServiceRecipe } from "./recipes.js";
+
 export type LeverWhere = "openMemorySession" | "proactiveInjector" | "HostHookAdapter" | "runHostHook" | "CrossEncoderReranker";
 
 export type LeverValue = boolean | number | string | readonly string[];
@@ -47,6 +49,7 @@ export interface LeverRecipe {
 export interface LeverCatalog {
   readonly levers: readonly Lever[];
   readonly recipes: readonly LeverRecipe[];
+  readonly service: { readonly recipes: readonly ServiceRecipe[]; readonly levers: readonly string[] };
 }
 
 const INDEX_BUILD_NOTE = "Read when the index is built, so a change takes a session reopen.";
@@ -644,4 +647,4 @@ function deepFreeze<T>(value: T): T {
   return value;
 }
 
-export const LEVER_CATALOG = deepFreeze({ levers: LEVERS, recipes: RECIPES } as const satisfies LeverCatalog);
+export const LEVER_CATALOG = deepFreeze({ levers: LEVERS, recipes: RECIPES, service: { recipes: SERVICE_RECIPES, levers: SERVICE_LEVERS } } as const satisfies LeverCatalog);

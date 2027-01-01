@@ -1,6 +1,6 @@
 import { request } from "node:http";
 import { connect } from "node:net";
-import { readdirSync, realpathSync } from "node:fs";
+import { accessSync, constants, readdirSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
@@ -8,6 +8,12 @@ import { socketPathProblem } from "../host/socket_path.js";
 import { isPaidSubscriptionTier, isSaihmAccountTier } from "../entitlement/entitlement.js";
 import { homeBefore } from "../host/down_notice.js";
 import { howItStarts, startsItself } from "../host/start_service.js";
+import { markdownSelection, selectedFileMeta } from "../adapter/markdown_files.js";
+import { correctionsIn, inFull, NOT_NOTES, notedIn } from "../host/corrections.js";
+import { HELPER_TOLD_BYTES, MOST_TOLD_BYTES } from "../host/session_start_event.js";
+import { sessionOf } from "./recall.js";
+import { SessionRecipes } from "../service/session_recipes.js";
+import { readConfigFile } from "./config.js";
 import { FREE_PLAN_LINE, NODE_FLOOR, homePaths, nodeVersionProblem, octal, packageRoot, packageVersion, parseShmHookCommand, pathFact, printable, printableLine, shmHome, stableNodePath, storeKeyProblem } from "./home.js";
 import { hasOwnSetup, repositoryOf, servesFolder } from "./places.js";
 
@@ -199,19 +205,61 @@ export async function statusLines(env: StatusEnv, seen?: { answering?: boolean }
     lines.push(`service: answering on ${printable(p.socket)}${notes.length > 0 ? ` (${notes.join("; ")})` : ""}`);
     const own = packageVersion(packageRoot());
     lines.push(probe.version === own ? `service version: ${own}` : `service version: ${probe.version ?? VERSION_UNSAID}; to use ${printable(own)}, ${probe.itself === true ? `run: ${printable(thisVersion(own, p.socket, env.homeDir, "setup"))}` : `stop the service, then run: ${printable(thisVersion(own, p.socket, env.homeDir, "serve"))}`}`);
-    if (probe.itself === true) lines.push("who started it: SHM, with a session or a prompt; it ends after 12 hours without one, and shm stop ends it at once");
+    if (probe.itself === true) lines.push("who started it: SHM, by itself; it ends after 12 hours without a prompt or a recall, and shm stop ends it at once");
     if (probe.lastError !== undefined) lines.push(`service: the reason it gives: ${printable(probe.lastError, 600)}`);
     lines.push(probe.tier !== undefined ? `tier: ${probe.tier} (as the service reports it)` : "tier: the service did not report one");
     if (probe.tier !== undefined && !isPaidSubscriptionTier(probe.tier)) lines.push(FREE_PLAN_LINE);
     if (probe.hookInputs !== undefined) lines.push(hookInputsLine(probe.hookInputs));
   }
+  if (home.kind === "dir") lines.push(...workLines(p.home, sessionOf(process.env)));
   lines.push(...unitNotes(env.homeDir, packageVersion(packageRoot()), startsItself(p.home)));
   const sockets: string[] = [];
-  lines.push(...hookLines(resolve(env.cwd ?? process.cwd(), env.projectDir ?? "."), { path: env.nodePath ?? process.execPath, version: env.nodeVersion, shm: packageVersion(packageRoot()) }, sockets));
+  lines.push(...hookLines(resolve(env.cwd ?? process.cwd(), env.projectDir ?? "."), { path: env.nodePath ?? process.execPath, version: env.nodeVersion, shm: packageVersion(packageRoot()), helpers: tellsHelpers(p.home) }, sockets));
   for (const sock of sockets.filter((x) => x !== p.socket)) {
     const other = await probeService(sock, env.timeoutMs ?? 2000);
     lines.push(`hooks: their socket ${printable(sock)} is not this SHM home's (${printable(p.home)}); service there: ${other.answering ? "answering" : `not answering (${other.reason}); until it does, this project's prompts go on without notes (run shm serve with the XDG_DATA_HOME of that home)`}`);
   }
+  return lines;
+}
+
+function tellsHelpers(home: string): boolean {
+  const c = readConfigFile(join(home, "config.json"));
+  return c.state === "ok" && c.config.brief !== false && c.config.helperMaxBytes !== 0 && (c.config.prompt?.enabled !== false || c.config.guidance === true);
+}
+
+function unreadable(notes: string): readonly string[] {
+  try {
+    return selectedFileMeta(notes, markdownSelection({ exclude: NOT_NOTES })).flatMap(({ name }) => {
+      try {
+        accessSync(join(notes, name), constants.R_OK);
+        return [];
+      } catch {
+        return [name];
+      }
+    });
+  } catch {
+    return [];
+  }
+}
+
+const LONGEST_COUNT_MS = 5_000;
+export function workLines(home: string, session?: string): string[] {
+  const config = readConfigFile(join(home, "config.json"));
+  if (config.state !== "ok" || config.config.notes === null) return [];
+  const { brief, guidance, notes, prompt, helperMaxBytes } = config.config, recipes = new SessionRecipes({ file: join(home, "recipes.json"), readOnly: true }), { recipe, from, workstream } = recipes.inEffect(undefined), its = recipes.inEffect(session), own = recipes.chosen - (its.from === "session" ? 1 : 0);
+  const only = (of: string | undefined): string => (of === undefined ? "" : `, and only notes of the workstream ${printable(of)} come`), mine = its.from === "session";
+  const lines = [`recipe: ${recipe.title}${from === "all" ? `, chosen for all sessions${only(workstream)}` : ""}${mine ? `; this session chose ${its.recipe.title}${only(its.workstream)}` : ""}${own > 0 ? `; ${own} ${mine ? "other " : ""}${own === 1 ? "session" : "sessions"} chose one of ${own === 1 ? "its" : "their"} own lately` : ""} (shm recipe says more)`];
+  if (brief === false || (prompt?.enabled === false && guidance !== true)) lines.push(`start of a session: nothing is told (${brief === false ? "shm setup --brief turns it on" : "SHM brings nothing to a session now: shm setup --prompt-memories turns that on"})`);
+  else {
+    try {
+      const { corrections } = correctionsIn(notes, { noted: notedIn(home, notes), longestMs: LONGEST_COUNT_MS });
+      const full = inFull(corrections, MOST_TOLD_BYTES), its = inFull(corrections, helperMaxBytes ?? HELPER_TOLD_BYTES), most = its < corrections.length && helperMaxBytes !== 0 ? `, ${full} of them in full (a helper ${its})` : full < corrections.length ? `, ${full} of them in full` : "";
+      lines.push(`start of a session: ${helperMaxBytes === 0 ? "it is" : "it and its helpers are"} told the corrections in the notes, ${corrections.length} now${most}, and how to ask SHM${helperMaxBytes === 0 ? "; its helpers are told nothing" : ""}`);
+    } catch {
+    }
+  }
+  const left = unreadable(notes);
+  if (left.length > 0) lines.push(`notes left out: ${left.length} can't be read by this account: ${left.slice(0, 5).map((name) => printable(name)).join(", ")}${left.length > 5 ? ` and ${left.length - 5} more` : ""}`);
   return lines;
 }
 
@@ -229,7 +277,7 @@ function realOr(dir: string): string {
 
 const NVM_NODE = /\/versions\/node\/v(\d{1,6}\.\d{1,6}\.\d{1,6})\/bin\/node$/;
 
-export function hookLines(project: string, current: { readonly path: string; readonly version: string; readonly shm?: string }, sockets?: string[]): string[] {
+export function hookLines(project: string, current: { readonly path: string; readonly version: string; readonly shm?: string; readonly helpers?: boolean }, sockets?: string[]): string[] {
   const settings = join(project, ".claude", "settings.local.json");
   const shownSettings = printable(settings);
   const f = pathFact(settings, { withText: true });
@@ -246,18 +294,18 @@ export function hookLines(project: string, current: { readonly path: string; rea
   } catch {
     return [`hooks: ${shownSettings} is not valid JSON`];
   }
-  const commands: string[] = [];
+  const commands: string[] = [], events = new Set<string>();
   const unreadable: string[] = [];
   const hooks = typeof root === "object" && root !== null ? (root as Record<string, unknown>)["hooks"] : undefined;
   if (typeof hooks === "object" && hooks !== null) {
-    for (const list of Object.values(hooks as Record<string, unknown>)) {
+    for (const [event, list] of Object.entries(hooks as Record<string, unknown>)) {
       if (!Array.isArray(list)) continue;
       for (const group of list as unknown[]) {
         const inner = typeof group === "object" && group !== null ? (group as Record<string, unknown>)["hooks"] : undefined;
         if (!Array.isArray(inner)) continue;
         for (const h of inner as unknown[]) {
           const c = typeof h === "object" && h !== null ? (h as Record<string, unknown>)["command"] : undefined;
-          if (typeof c === "string" && parseShmHookCommand(c) !== undefined) commands.push(c);
+          if (typeof c === "string" && parseShmHookCommand(c) !== undefined) commands.push(c) && events.add(event);
           else if (typeof c === "string" && c.includes("/dist/host/cli.js")) unreadable.push(c);
         }
       }
@@ -266,6 +314,7 @@ export function hookLines(project: string, current: { readonly path: string; rea
   const unreadableLines = unreadable.length === 0 ? [] : [`hooks: ${shownSettings} also holds ${unreadable.length === 1 ? "a hook entry" : `${unreadable.length} hook entries`} that may run SHM's hook client in a form status does not read (shell quoting or expansion); if one is SHM's for this project, remove it, or two run on every prompt`];
   if (commands.length === 0) return [`hooks: ${shownSettings} holds no SHM entries (run shm setup in the project)`, ...unreadableLines];
   const lines = [`hooks: ${shownSettings}: ${commands.length} SHM ${commands.length === 1 ? "entry" : "entries"}`, ...unreadableLines];
+  if (current.helpers === true && events.has("SessionStart") && !events.has("SubagentStart")) lines.push("hooks: a session's helpers (subagents) aren't told the corrections in the notes here yet: run shm setup in this project once more");
   const parsed = commands.map((c) => parseShmHookCommand(c)!);
   const elsewhere = [...new Set(parsed.map((p) => p.project).filter((p) => p.normalize("NFC") !== here.normalize("NFC")))];
   if (elsewhere.length > 0) lines.push(`hooks: ${elsewhere.length === new Set(parsed.map((p) => p.project)).size ? "they" : "some"} were made for ${elsewhere.map((p) => printable(p)).join(", ")}, not for this folder, and add nothing to prompts here (after a project was renamed or moved: run shm setup in it)`);

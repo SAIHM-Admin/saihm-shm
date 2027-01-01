@@ -2,6 +2,7 @@ import { closeSync, openSync, statSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { ON_TOP } from "../inject/parts.js";
 import { DEFAULT_HOST_MAX_BYTES, DEFAULT_HOST_TURN_ITEMS, MAX_HOST_ITEMS, MAX_HOST_MAX_BYTES, MIN_HOST_HEAD_BYTES, NOTE_EXTENSION, NOTE_MAX_BYTES, NOTE_NAME_MAX_BYTES, SAIHM_CELL_ID_LENGTH, promptReplyFraming } from "../host/adapter.js";
+import { MOST_TOLD_BYTES } from "../host/session_start_event.js";
 import { socketPathProblem } from "../host/socket_path.js";
 import { PRODUCTION_PROFILE } from "../profile/production.js";
 import { writeFileAtomic } from "../store/atomic_write.js";
@@ -33,6 +34,8 @@ export interface ShmConfig {
   readonly guidance?: boolean;
   readonly prompt?: PromptSettings;
   readonly autostart?: boolean;
+  readonly brief?: boolean;
+  readonly helperMaxBytes?: number;
   readonly saihm: SaihmClientSpec;
 }
 
@@ -117,7 +120,7 @@ export function clientVersionOf(spec: SaihmClientSpec): string | undefined {
   return isClientVersion(v) ? v : undefined;
 }
 
-const KEYS = ["version", "socket", "notes", "projects", "claudeConfigDir", "guidance", "prompt", "autostart", "saihm"] as const;
+const KEYS = ["version", "socket", "notes", "projects", "claudeConfigDir", "guidance", "prompt", "autostart", "brief", "helperMaxBytes", "saihm"] as const;
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export function configProblem(value: unknown): string | undefined {
@@ -138,7 +141,9 @@ export function configProblem(value: unknown): string | undefined {
   const cd = value["claudeConfigDir"];
   if (typeof cd !== "string" || !isAbsolute(cd)) return '"claudeConfigDir" must be an absolute path';
   if ("guidance" in value && typeof value["guidance"] !== "boolean") return '"guidance" must be true or false';
-  if ("autostart" in value && typeof value["autostart"] !== "boolean") return '"autostart" must be true or false';
+  for (const key of ["autostart", "brief"]) if (key in value && typeof value[key] !== "boolean") return `"${key}" must be true or false`;
+  const h = value["helperMaxBytes"];
+  if ("helperMaxBytes" in value && !(typeof h === "number" && Number.isInteger(h) && h >= 0 && h <= MOST_TOLD_BYTES)) return `"helperMaxBytes" must be a whole number from 0 to ${MOST_TOLD_BYTES}`;
   if ("prompt" in value) {
     const pp = promptSettingsProblem(value["prompt"]);
     if (pp !== undefined) return pp;
@@ -183,6 +188,8 @@ export function renderConfig(c: ShmConfig): string {
     guidance: c.guidance === true,
     ...(prompt !== undefined ? { prompt } : {}),
     ...(c.autostart === false ? { autostart: false } : {}),
+    ...(c.brief === false ? { brief: false } : {}),
+    ...(c.helperMaxBytes !== undefined ? { helperMaxBytes: c.helperMaxBytes } : {}),
     saihm: { command: c.saihm.command, args: [...c.saihm.args] },
   };
   const problem = configProblem(ordered);
@@ -200,6 +207,8 @@ export interface ConfigUpdate {
   readonly guidance: boolean;
   readonly prompt?: PromptSettings;
   readonly autostart?: boolean;
+  readonly brief?: boolean;
+  readonly helperMaxBytes?: number;
 }
 
 export interface PromptSettingsChange {
@@ -222,7 +231,7 @@ export function resolvePromptSettings(recorded: PromptSettings | undefined, chan
 export function mergeConfig(existing: ShmConfig | undefined, u: ConfigUpdate): ShmConfig {
   const projects = existing === undefined ? [u.project] : existing.projects.includes(u.project) ? [...existing.projects] : [...existing.projects, u.project];
   const prompt = orderedPrompt(u.prompt) as PromptSettings | undefined;
-  return { version: u.version, socket: u.socket, notes: u.notes ?? existing?.notes ?? null, projects, claudeConfigDir: u.claudeConfigDir, guidance: u.guidance, ...(prompt !== undefined ? { prompt } : {}), ...(u.autostart === false ? { autostart: false } : {}), saihm: saihmClientSpec(u.saihmVersion) };
+  return { version: u.version, socket: u.socket, notes: u.notes ?? existing?.notes ?? null, projects, claudeConfigDir: u.claudeConfigDir, guidance: u.guidance, ...(prompt !== undefined ? { prompt } : {}), ...(u.autostart === false ? { autostart: false } : {}), ...(u.brief === false ? { brief: false } : {}), ...(u.helperMaxBytes !== undefined ? { helperMaxBytes: u.helperMaxBytes } : {}), saihm: saihmClientSpec(u.saihmVersion) };
 }
 
 export function sameConfig(a: ShmConfig, b: ShmConfig): boolean {
@@ -230,8 +239,8 @@ export function sameConfig(a: ShmConfig, b: ShmConfig): boolean {
 }
 
 export function worksAlike(a: ShmConfig, b: ShmConfig): boolean {
-  const { autostart: _, ...read } = a;
-  return sameConfig({ ...read, version: b.version, projects: b.projects, ...(b.autostart !== undefined ? { autostart: b.autostart } : {}) }, b);
+  const { autostart: _, brief: __, helperMaxBytes: ___, ...read } = a;
+  return sameConfig({ ...read, version: b.version, projects: b.projects, ...(b.autostart !== undefined ? { autostart: b.autostart } : {}), ...(b.brief !== undefined ? { brief: b.brief } : {}), ...(b.helperMaxBytes !== undefined ? { helperMaxBytes: b.helperMaxBytes } : {}) }, b);
 }
 
 export type ReadConfig =

@@ -13,6 +13,9 @@ export interface ScoredHit {
   readonly score: number;
   readonly text?: string;
   readonly ofDay?: true;
+  readonly on?: number;
+  readonly elsewhen?: true;
+  readonly within?: true;
 }
 
 export interface Around {
@@ -49,6 +52,7 @@ export interface RankRetriever {
   selectDetailed?(query: string, opts?: SelectOpts): Promise<readonly RankedHit[]>;
   things?(words: Iterable<string>, opts?: AdmissionOpts): Things;
   inside?(question: string, opts?: InsideOpts): Promise<readonly InsideHit[]>;
+  readonly everywhere?: true;
 }
 
 export interface AnswerLayerConfig {

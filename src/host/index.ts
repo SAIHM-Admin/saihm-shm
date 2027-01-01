@@ -27,6 +27,7 @@ export {
   type SessionStartEvent,
   type SessionStartSource,
 } from "./session_start_event.js";
+export { correctionsIn, correctionsText, type Correction, type Looked } from "./corrections.js";
 export {
   SessionStartBrief,
   routeHostHooks,

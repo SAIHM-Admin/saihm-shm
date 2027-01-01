@@ -11,9 +11,11 @@ export const USAGE = [
   "  setup    create SHM's home, store key and config, and add SHM's Claude Code hook entries to a project",
   "  status   show the Node version, SHM's home, whether the store key is present, and whether the service answers",
   "  serve    run the resident service on the unix socket in SHM's home",
-  "  stop     end the service, also one that a session or a prompt started",
+  "  start    start the service in the background now, as a session does",
+  "  stop     end the service, also one that SHM started by itself",
   "  hook     the hook client a coding host runs (reads the hook input on stdin)",
   "  recall   recall by meaning, from the local service",
+  "  recipe   say by which recipe the notes are found, or switch to another: fast-and-lean, deep-recall and more",
   "  mcp      an MCP stdio server with one tool: recall by meaning",
   "  version  print SHM's version (also: shm --version)",
   "",
@@ -114,15 +116,19 @@ export async function main(argv: readonly string[], io: CliIo = processIo()): Pr
       return (await import("./status.js")).runStatus(rest, io);
     case "serve":
       return (await import("./serve.js")).runServe(rest, io, io.outputGone !== undefined ? { outputGone: io.outputGone } : {});
+    case "start":
+      return (await import("./start.js")).runStart(rest, io);
     case "stop":
       return (await import("./stop.js")).runStop(rest, io);
     case "hook":
       await (await import("./hook.js")).runHook(rest);
       return 0;
     case "recall": {
-      const code: unknown = await (await import("./recall.js")).runRecall([...rest]);
+      const code: unknown = await (await import("./recall.js")).runRecall([...rest], { start: async (socket, deps) => (await import("./start.js")).startAndWait(socket, { ...deps, withinMs: 30_000 }) });
       return typeof code === "number" ? code : undefined;
     }
+    case "recipe":
+      return (await import("./recipe.js")).runRecipe([...rest], { start: async (socket, deps) => (await import("./start.js")).startAndWait(socket, { ...deps, withinMs: 30_000 }) });
     case "mcp": {
       if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
         io.out(MCP_USAGE);
@@ -133,7 +139,7 @@ export async function main(argv: readonly string[], io: CliIo = processIo()): Pr
         io.err(MCP_USAGE);
         return 2;
       }
-      const code: unknown = await (await import("./mcp.js")).runMcp();
+      const code: unknown = await (await import("./mcp.js")).runMcp({ start: async (socket, fresh) => ["started", "starting"].includes(await (await import("../host/start_service.js")).startService(socket, fresh)) });
       return typeof code === "number" ? code : undefined;
     }
     case "version":

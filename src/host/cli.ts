@@ -35,6 +35,7 @@ async function main(): Promise<void> {
     ...(values.path !== undefined ? { path: values.path } : {}),
     ...(values["say-when-down"] === true ? { whenDown: async () => (await import("./down_notice.js")).downNotice(values.socket) } : {}),
     start: async (fresh) => (await import("./start_service.js")).startAndSay(values.socket, fresh),
+    brief: async (began) => (await import("./corrections.js")).briefFor(values.socket, began),
   });
   process.stdin.destroy();
 }

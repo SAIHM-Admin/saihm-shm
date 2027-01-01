@@ -6,6 +6,7 @@ export type LabelLookup = (cellId: string) => string | undefined;
 export interface QueryExpansionConfig {
   readonly prfN: number;
   readonly prfM: number;
+  readonly beside?: boolean;
 }
 
 export const DEFAULT_QUERY_EXPANSION: QueryExpansionConfig = { prfN: 10, prfM: 10 };
@@ -49,6 +50,8 @@ export class PseudoRelevanceExpander implements RankRetriever {
   readonly inside?: NonNullable<RankRetriever["inside"]>;
   private readonly prfN: number;
   private readonly prfM: number;
+  private readonly beside: boolean;
+  readonly selectDetailed?: NonNullable<RankRetriever["selectDetailed"]>;
 
   constructor(
     private readonly base: RankRetriever,
@@ -57,18 +60,30 @@ export class PseudoRelevanceExpander implements RankRetriever {
   ) {
     this.prfN = posIntOr(cfg.prfN, DEFAULT_QUERY_EXPANSION.prfN);
     this.prfM = posIntOr(cfg.prfM, DEFAULT_QUERY_EXPANSION.prfM);
+    this.beside = cfg.beside === true;
+    const detailed = base.selectDetailed;
+    if (detailed !== undefined) this.selectDetailed = (query, opts) => this.twice(query, opts, (q, o) => detailed.call(base, q, o), (h) => h.cellId);
     if (base.things !== undefined) this.things = (words, opts) => base.things!(words, opts);
     if (base.inside !== undefined) this.inside = (question, opts) => base.inside!(question, opts);
   }
 
   async select(query: string, opts?: SelectOpts): Promise<string[]> {
-    const seeds = await this.base.select(query, withPool(opts, this.prfN));
+    return [...(await this.twice(query, opts, (q, o) => this.base.select(q, o), (id) => id))];
+  }
+
+  private async twice<T>(query: string, opts: SelectOpts | undefined, ask: (query: string, opts: SelectOpts | undefined) => Promise<readonly T[]>, idOf: (hit: T) => string): Promise<readonly T[]> {
+    const own = await ask(query, this.beside ? opts : withPool(opts, this.prfN));
     const seedLabels: string[] = [];
-    for (const id of seeds) {
+    for (const id of own.slice(0, this.prfN).map(idOf)) {
       const l = this.labelOf(id);
       if (l !== undefined) seedLabels.push(l);
     }
     const expanded = expandQuery(query, seedLabels, this.prfM);
-    return this.base.select(expanded, opts);
+    if (this.beside && expanded === query) return own;
+    const more = await ask(expanded, opts);
+    if (!this.beside) return more;
+    const both = new Map<string, T>();
+    for (let i = 0; i < Math.max(own.length, more.length); i++) for (const hit of [own[i], more[i]]) if (hit !== undefined && !both.has(idOf(hit))) both.set(idOf(hit), hit);
+    return [...both.values()].slice(0, opts?.maxK ?? both.size);
   }
 }

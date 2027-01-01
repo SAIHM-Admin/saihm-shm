@@ -5,7 +5,7 @@ import type { LabelLookup } from "./reranking_retriever.js";
 import { DEFAULT_RERANK } from "./reranking_retriever.js";
 import type { RankedHit } from "../retrieval/semantic.js";
 import { SessionClosedError } from "../retrieval/session_closed.js";
-import { asksFor, asksHeld, dayPoints, daysAsked, isBeside, isDay, meantBy, nearest, onlyDays, timesOf, undated, withDay, yearlyOf } from "../retrieval/days.js";
+import { asksFor, asksHeld, type Day, dayPoints, daysAsked, isBeside, isDay, meantBy, monthsOf, nearest, onlyDays, onOf, timesOf, undated, withDay, yearlyOf } from "../retrieval/days.js";
 import { holding, wordsOf } from "../retrieval/words.js";
 import { ANSWERS, REPEATS, SAID_LESS, SURE, saidBy, sentenceOn, type Passage, type Wanted } from "../retrieval/inside.js";
 
@@ -15,6 +15,7 @@ export type PassageSource = (question: string, wanted: Wanted & Pick<InsideOpts,
 
 const INSIDE_POOL = 8;
 const OTHER_TIME = -6;
+const NOT_OF_IT = ANSWERS - SURE - 0.5;
 const CLEARLY = 1.5;
 const LABEL_BEFORE = 60;
 const after = (score: number, less: number): number => (score >= ANSWERS ? Math.max(ANSWERS, score - less) : score - less);
@@ -23,6 +24,8 @@ const CLOSER = 4;
 const NEAR = -6;
 const ALONE: readonly [one: number, two: number] = [-2, 0];
 const answersBy = (score: number, having = Infinity): number => (score < ANSWERS && score >= (ALONE[having - 1] ?? ANSWERS) ? ANSWERS : score);
+
+const CALLED = -5;
 
 const OWN_WORDS = 4;
 
@@ -53,7 +56,9 @@ function inTurn(found: readonly Passage[], also: ReadonlySet<string> | undefined
 export class RerankingRankRetriever implements RankRetriever {
   readonly things?: NonNullable<RankRetriever["things"]>;
   readonly inside?: NonNullable<RankRetriever["inside"]>;
+  readonly everywhere?: true;
   private readonly rerankK: number;
+  private readonly poolAtMost: number;
   private readonly textOf: PoolTextSource | undefined;
   private readonly onFallback: ((err: unknown) => void) | undefined;
   private attempts = 0;
@@ -63,17 +68,19 @@ export class RerankingRankRetriever implements RankRetriever {
     private readonly base: RankRetriever,
     private readonly reranker: Reranker,
     private readonly labelOf: LabelLookup,
-    cfg: { rerankK?: number; textOf?: PoolTextSource; passages?: PassageSource; onFallback?: (err: unknown) => void } = {},
+    cfg: { rerankK?: number; textOf?: PoolTextSource; passages?: PassageSource; onFallback?: (err: unknown) => void; insidePool?: number; everywhere?: boolean; poolAtMost?: number } = {},
   ) {
     this.rerankK =
       Number.isFinite(cfg.rerankK) && (cfg.rerankK as number) >= 1
         ? Math.floor(cfg.rerankK as number)
         : DEFAULT_RERANK.rerankK;
     this.textOf = cfg.textOf;
+    this.poolAtMost = cfg.poolAtMost ?? Infinity;
     this.onFallback = cfg.onFallback;
     if (base.things !== undefined) this.things = (words, opts) => base.things!(words, opts);
-    const passages = cfg.passages;
-    if (passages !== undefined) this.inside = (question, opts) => this.judged(question, () => passages(question, { ...opts, most: opts?.pool ?? INSIDE_POOL }, admissionOf(opts)), opts);
+    const passages = cfg.passages, atLeast = cfg.insidePool ?? 0;
+    if (passages !== undefined) this.inside = (question, opts) => this.judged(question, () => passages(question, { ...opts, most: Math.max(opts?.pool ?? INSIDE_POOL, atLeast) }, admissionOf(opts)), opts);
+    if (passages !== undefined && cfg.everywhere === true) this.everywhere = true;
   }
 
   private readonly calls: { readonly chars: number; readonly took: number }[] = [];
@@ -120,7 +127,10 @@ export class RerankingRankRetriever implements RankRetriever {
   }
 
   private async judged(question: string, look: () => readonly Passage[], { also, among, until, unjudged }: InsideOpts = {}): Promise<readonly InsideHit[]> {
-    const read = ({ cellId, text, name, below }: Passage): string => {
+    const very = new Map<string, readonly Day[]>();
+    const surely = (cue: string): readonly Day[] => { let days = very.get(cue); if (days === undefined) very.set(cue, (days = ((all) => (all.every((d) => asksFor(cue, d)) ? all : []))(daysAsked(cue)))); return days; };
+    const read = (p: Passage): string => { const days = (p.more ?? 0) > 0 ? [] : surely(p.asks ?? question); return days.length === 0 ? said(p) : said({ ...p, text: undated(p.text, (d) => days.some((q) => isDay(q, d) || isBeside(q, d))) }); };
+    const said = ({ cellId, text, name, below }: Passage): string => {
       const label = (this.labelOf(cellId) ?? "").slice(0, LABEL_BEFORE), called = name === undefined || label.toLowerCase().startsWith(name.toLowerCase()) ? "" : `${name}: `;
       return `${called}${label} … ${below === undefined ? "" : `${below}: `}${text.replace(/\s+/g, " ")}`;
     };
@@ -168,7 +178,8 @@ export class RerankingRankRetriever implements RankRetriever {
     const only = new Set([...new Set(passages.filter(({ more = 0 }) => more > 0).map(({ asks = question }) => asks))].filter((cue) => asksHeld(daysAsked(cue)))), ofIt = (cue: string, more: number): boolean => more > 0 && only.has(cue);
     const meant = new Map<string, number>();
     for (const [i, s] of scores.entries()) if ((passages[i]!.more ?? 0) > 0 && passages[i]!.second !== true) meant.set(passages[i]!.cellId, Math.max(s, meant.get(passages[i]!.cellId) ?? -Infinity));
-    const behind = passages.map((p, i) => p.behind === true || (p.second === true && scores[i]! < (meant.get(p.cellId) ?? -Infinity) + CLEARLY)), rivals = behind.includes(true), of = passages.slice(0, scores.length).map(({ cellId, text, found = text, asks = question, less = 0, named, more = 0, around }, i) => ({ cellId, score: after(Math.max(named === true ? ANSWERS + (rivals && !behind[i]! ? 1 : 0) : -Infinity, withDay(scores[i]!, more, ofIt(asks, more)) + (ofIt(asks, more) ? SURE - 0.5 : 0) + (asks === question ? 0 : SAID_LESS)), among === undefined ? less : 0), text: texts[i]!, passage: found, ...(around === undefined ? {} : { around }), ...(asks === question ? {} : { said: true as const }), ...(more > 0 ? { ofDay: true as const } : {}), ...(behind[i]! ? { behind: true as const } : {}) }));
+    const alone = new Set([...new Set(passages.flatMap(({ more = 0, asks = question }) => (more > 0 ? [asks] : [])))].filter(onlyDays)), unlessOf = (asks: string, more: number, score: number): number => (more > 0 || !alone.has(asks) ? score : Math.min(score, NOT_OF_IT));
+    const behind = passages.map((p, i) => p.behind === true || (p.second === true && scores[i]! < (meant.get(p.cellId) ?? -Infinity) + CLEARLY)), rivals = behind.includes(true), of = passages.slice(0, scores.length).map(({ cellId, text, found = text, asks = question, less = 0, named, called, more = 0, on, around }, i) => ({ cellId, score: unlessOf(asks, more, after(Math.max(named === true ? ANSWERS + (rivals && !behind[i]! ? 1 : 0) : called === true && scores[i]! >= CALLED ? ANSWERS : -Infinity, withDay(scores[i]!, more, ofIt(asks, more)) + (ofIt(asks, more) ? SURE - 0.5 : 0) + (asks === question ? 0 : SAID_LESS)), among === undefined ? less : 0)), text: texts[i]!, passage: found, ...(around === undefined ? {} : { around }), ...(asks === question ? {} : { said: true as const }), ...(more > 0 ? { ofDay: true as const } : {}), ...(on === undefined ? {} : { on }), ...(behind[i]! ? { behind: true as const } : {}) }));
     const best = new Map<string, number>(), ahead = new Map<string, InsideHit>();
     for (const h of of) if (h.ofDay === true) {
       best.set(h.cellId, Math.max(h.score, best.get(h.cellId) ?? -Infinity));
@@ -203,7 +214,8 @@ export class RerankingRankRetriever implements RankRetriever {
   private async rankPool(query: string, pool: string[], opts?: SelectOpts): Promise<ScoredHit[]> {
     const texts = await this.candidateTexts(pool), all = daysAsked(query), dated = all.length > 0, yearly = dated ? yearlyOf(texts.map((c) => c.cellId), nearest(all), query) : undefined, own = !dated ? [] : texts.map((c) => timesOf(all, c.cellId, c.text, yearly)), asked = meantBy(all, own.flat()), points = own.map((days) => dayPoints(asked, days, all));
     const candidates = !dated || !(own.some((days) => dayPoints(asked, days) > 0) || all.every((d) => asksFor(query, d))) ? texts : texts.map((c) => ({ ...c, text: undated(c.text, (d) => all.some((q) => isDay(q, d) || isBeside(q, d))) }));
-    const scores: number[] = [], words = opts?.words, held = asksHeld(all);
+    const scores: number[] = [], words = opts?.words, held = asksHeld(all), only = held || onlyDays(query), surely = dated && all.every((d) => asksFor(query, d));
+    const isElsewhen = (i: number): boolean => dated && !((points[i] ?? 0) > 0) && own[i]!.some((d) => d.aside !== true);
     if (words === undefined) await this.inPortions(candidates, scores, (some) => this.reranker.score(query, some), (some) => charsOf(query, some), { until: opts?.until, sure: LABELS_FIRST });
     else {
       const each = this.askedWith(query, candidates, words);
@@ -211,9 +223,12 @@ export class RerankingRankRetriever implements RankRetriever {
     }
     if (scores.length < pool.length) opts?.unjudged?.(pool.length - scores.length);
     return scores
-      .map((s, i) => ({ cellId: pool[i]!, s: held && !((points[i] ?? 0) > 0) && own[i]!.some((d) => d.aside !== true) ? Math.min(s, OTHER_TIME) : withDay(s, points[i] ?? 0, held), i }))
+      .map((s, i) => ({ cellId: pool[i]!, s: only && isElsewhen(i) ? Math.min(s, OTHER_TIME) : withDay(s, points[i] ?? 0, held), i }))
       .sort((a, b) => b.s - a.s || a.i - b.i)
-      .map((o) => ({ cellId: o.cellId, score: o.s, ...(opts?.texts === true ? { text: texts[o.i]!.text } : {}), ...((points[o.i] ?? 0) > 0 ? { ofDay: true as const } : {}) }));
+      .map((o) => {
+        const isOf = (points[o.i] ?? 0) > 0, on = isOf ? onOf(all, o.cellId, own[o.i]!) : undefined, within = !isOf && dated && !held && monthsOf(o.cellId, texts[o.i]!.text).some((m) => all.some((q) => isDay(q, m)));
+        return { cellId: o.cellId, score: o.s, ...(opts?.texts === true ? { text: texts[o.i]!.text } : {}), ...(isOf ? { ofDay: true as const, ...(on === undefined ? {} : { on }) } : surely && isElsewhen(o.i) ? { elsewhen: true as const } : {}), ...(within ? { within: true as const } : {}) };
+      });
   }
 
   private askedWith(query: string, candidates: readonly RerankCandidate[], words: ReadonlyMap<string, number>): readonly Asked[] {
@@ -229,7 +244,7 @@ export class RerankingRankRetriever implements RankRetriever {
 
   private poolK(opts: SelectOpts | undefined): number {
     const k = opts?.pool ?? this.rerankK;
-    return Math.max(k, opts?.maxK ?? k);
+    return Math.min(Math.max(k, opts?.maxK ?? k), this.poolAtMost);
   }
 
   async select(query: string, opts?: SelectOpts): Promise<string[]> {
@@ -268,7 +283,7 @@ export class RerankingRankRetriever implements RankRetriever {
         opts,
       );
       const byId = new Map(pool.map((h) => [h.cellId, h]));
-      return bound(order.map((o) => ({ ...byId.get(o.cellId)!, ...(Number.isFinite(o.score) ? { score: o.score } : {}) })));
+      return bound(order.map((o) => ({ ...byId.get(o.cellId)!, ...(Number.isFinite(o.score) ? { score: o.score } : {}), ...(o.ofDay === true ? { ofDay: true as const } : {}), ...(o.on === undefined ? {} : { on: o.on }), ...(o.elsewhen === true ? { elsewhen: true as const } : {}), ...(o.within === true ? { within: true as const } : {}) })));
     } catch (err) {
       if (err instanceof SessionClosedError) throw err;
       this.fallbacks++;

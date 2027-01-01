@@ -8,19 +8,17 @@ import { isDerivedLabel } from "../derived/codec.js";
 import { wordsOf } from "../retrieval/words.js";
 import { describeDocument, truncateCodePoints } from "./frontmatter.js";
 import { storedText } from "../retrieval/inside.js";
+import { asId } from "../retrieval/replaced.js";
 import { hourlyEpoch } from "./epoch.js";
+import { freshnessOf, markdownSelection, posInt, selectedFileMeta, selectsEntry, selectsSize, type MarkdownSelection, type SelectedFileMeta } from "./markdown_files.js";
 
 const DEFAULTS = {
-  extensions: [".md"] as readonly string[],
   labelChars: 120,
-  maxFileBytes: 1_048_576,
   recallCap: 200,
   tier: "file",
 } as const;
 
-function posInt(v: number | undefined, dflt: number): number {
-  return Number.isFinite(v) && (v as number) >= 1 ? Math.floor(v as number) : dflt;
-}
+const NOT_GIVEN: ReadonlySet<string> = new Set(["EACCES", "EPERM", "EIO"]);
 
 export interface MarkdownDirPortOptions {
   readonly dir: string;
@@ -30,11 +28,20 @@ export interface MarkdownDirPortOptions {
   readonly labelChars?: number;
   readonly maxFileBytes?: number;
   readonly recallCap?: number;
+  readonly heldBack?: HeldBack;
+}
+
+export interface HeldBack {
+  madeFrom(body: string): readonly string[];
+  holds(cellId: string, from: readonly string[]): boolean;
+  among(docs: readonly { readonly cellId: string; readonly from: readonly string[]; readonly body?: string; readonly mtimeNs?: bigint; readonly ctimeNs?: bigint }[]): ReadonlySet<string>;
+  version(): string;
 }
 
 export interface MarkdownDirStats {
   readonly files: number;
   readonly skippedTooLarge: number;
+  readonly unreadable: readonly string[];
   readonly skippedVanished: number;
   readonly stamped: number;
   readonly dated: number;
@@ -53,56 +60,10 @@ interface Doc extends ReadText {
   readonly stored: StoredText;
   readonly epoch: number;
   readonly byteSize: number;
+  readonly from: readonly string[];
 }
 
-export interface MarkdownSelection {
-  readonly extensions: readonly string[];
-  readonly exclude: ReadonlySet<string>;
-  readonly maxFileBytes: number;
-}
-
-export function markdownSelection(opts: Pick<MarkdownDirPortOptions, "extensions" | "exclude" | "maxFileBytes"> = {}): MarkdownSelection {
-  return {
-    extensions: (opts.extensions ?? DEFAULTS.extensions).map((e) => e.toLowerCase()),
-    exclude: new Set(opts.exclude ?? []),
-    maxFileBytes: posInt(opts.maxFileBytes, DEFAULTS.maxFileBytes),
-  };
-}
-
-export function selectsEntry(sel: MarkdownSelection, entry: { readonly name: string; isFile(): boolean }): boolean {
-  return entry.isFile() && sel.extensions.includes(extname(entry.name).toLowerCase()) && !sel.exclude.has(entry.name);
-}
-
-export function selectsSize(sel: MarkdownSelection, size: number): boolean {
-  return size <= sel.maxFileBytes;
-}
-
-export interface SelectedFileMeta {
-  readonly name: string;
-  readonly size: bigint;
-  readonly mtimeNs: bigint;
-  readonly ctimeNs: bigint;
-  readonly ino: bigint;
-}
-
-export function freshnessOf(files: readonly SelectedFileMeta[]): string {
-  const h = createHash("sha256");
-  for (const f of [...files].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
-    h.update(`${f.name}\u0000${f.size}\u0000${f.mtimeNs}\u0000${f.ctimeNs}\u0000${f.ino}\n`, "utf8");
-  }
-  return h.digest("hex");
-}
-
-export function selectedFileMeta(dir: string, sel: MarkdownSelection): SelectedFileMeta[] {
-  const out: SelectedFileMeta[] = [];
-  for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (!selectsEntry(sel, entry)) continue;
-    const st = lstatSync(join(dir, entry.name), { bigint: true, throwIfNoEntry: false });
-    if (st === undefined || !st.isFile() || !selectsSize(sel, Number(st.size))) continue;
-    out.push({ name: entry.name, size: st.size, mtimeNs: st.mtimeNs, ctimeNs: st.ctimeNs, ino: st.ino });
-  }
-  return out;
-}
+export { freshnessOf, markdownSelection, selectedFileMeta, selectsEntry, selectsSize, type MarkdownSelection, type SelectedFileMeta } from "./markdown_files.js";
 
 export type { StampSource } from "../retrieval/thread_lifecycle.js";
 
@@ -115,12 +76,14 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
   private readonly selection: MarkdownSelection;
   private readonly labelChars: number;
   private readonly recallCap: number;
+  private readonly heldBack: HeldBack | undefined;
   private docs: readonly Doc[] = [];
   private docOf: ReadonlyMap<string, Doc> = new Map();
   private seenSince = new Map<string, ReadText | undefined>();
   private stampMap = new Map<string, LifecycleStamp>();
   private typeMap = new Map<string, string>();
   private skippedTooLarge = 0;
+  private unreadable: readonly string[] = [];
   private skippedVanished = 0;
   private datedCount = 0;
 
@@ -130,23 +93,35 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
     this.selection = markdownSelection(opts);
     this.labelChars = posInt(opts.labelChars, DEFAULTS.labelChars);
     this.recallCap = posInt(opts.recallCap, DEFAULTS.recallCap);
+    this.heldBack = opts.heldBack;
+  }
+
+  private fromOf(body: string): readonly string[] {
+    return this.heldBack?.madeFrom(body) ?? [];
+  }
+  private held(cellId: string, from: readonly string[]): boolean {
+    return from.length > 0 && this.heldBack?.holds(cellId, from) === true;
   }
 
   freshness(): string {
-    return freshnessOf(selectedFileMeta(this.dir, this.selection));
+    return `${freshnessOf(selectedFileMeta(this.dir, this.selection))}${this.heldBack?.version() ?? ""}`;
   }
 
   readonly stampOf: StampLookup = (cellId: string): LifecycleStamp => this.stampMap.get(cellId) ?? {};
   readonly typeOf = (cellId: string): string | undefined => this.typeMap.get(cellId);
+  private changedMap: ReadonlyMap<string, number> = new Map();
+  readonly changedAt = (cellId: string): number | undefined => this.changedMap.get(cellId);
 
   readonly fileOf = (cellId: string): string | undefined => this.docOf.get(cellId)?.file;
+
+  readonly shown = (cellId: string): boolean => { const doc = this.docOf.get(cellId); return doc === undefined || !this.held(cellId, doc.from); };
 
   readonly bodyNow = async (cellId: string): Promise<RecalledBody | undefined> => {
     const doc = this.docOf.get(cellId);
     const held = this.seenSince.has(cellId) ? this.seenSince.get(cellId) : doc;
     const file = doc?.file ?? `${cellId}${this.selection.extensions[0] ?? ".md"}`;
     if (file !== basename(file) || this.selection.exclude.has(file)) return undefined;
-    const answer = (t: ReadText | undefined): RecalledBody | undefined => t && { cellId, plaintext: t.body, epoch: t.epoch, tier: DEFAULTS.tier };
+    const answer = (t: ReadText | undefined): RecalledBody | undefined => t && !this.held(cellId, this.fromOf(t.body)) ? { cellId, plaintext: t.body, epoch: t.epoch, tier: DEFAULTS.tier } : undefined;
     const { seenSince } = this;
     const seen = (t: ReadText | undefined): RecalledBody | undefined => {
       if (doc !== undefined) seenSince.set(cellId, t);
@@ -179,6 +154,7 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
     return {
       files: this.docs.length,
       skippedTooLarge: this.skippedTooLarge,
+      unreadable: this.unreadable,
       skippedVanished: this.skippedVanished,
       stamped,
       dated: this.datedCount,
@@ -193,10 +169,11 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
       .map((d) => d.name)
       .sort();
 
-    const docs: Doc[] = [];
+    const read: Doc[] = [];
     const stamps = new Map<string, LifecycleStamp>();
-    const types = new Map<string, string>();
+    const types = new Map<string, string>(), newer = new Map<string, string>();
     const seen = new Map<string, string>();
+    const unreadable: string[] = [];
     let skipped = 0;
     let vanished = 0;
     let dated = 0;
@@ -234,18 +211,18 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
       try {
         text = await readFile(path, "utf8");
       } catch (e) {
-        if ((e as NodeJS.ErrnoException).code === "ENOENT") {
-          seen.delete(cellId);
-          vanished++;
-          continue;
-        }
-        throw e;
+        const { code } = e as NodeJS.ErrnoException;
+        if (code !== "ENOENT" && !NOT_GIVEN.has(code ?? "")) throw e;
+        seen.delete(cellId);
+        if (code === "ENOENT") vanished++;
+        else unreadable.push(name);
+        continue;
       }
-      const { label: begins, stamp, body, epoch: authored, docType, title } = describeDocument(text, this.labelChars), called = calledOf(cellId);
+      const { label: begins, stamp, body, epoch: authored, docType, title, supersedes, supersededBy } = describeDocument(text, this.labelChars), called = calledOf(cellId);
       const label = title === undefined ? begins : titled(begins, title || called, this.labelChars);
       if (authored !== undefined) dated++;
       const before = this.docOf.get(cellId);
-      docs.push({
+      read.push({
         cellId,
         file: name,
         label,
@@ -253,23 +230,39 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
         stored: before?.body === text ? before.stored : storedText(cellId, text, { start: text.length - body.length, name: called }),
         epoch: authored ?? hourlyEpoch(Number(st.mtimeMs)),
         byteSize: Buffer.byteLength(text, "utf8"),
+        from: before?.body === text ? before.from : this.fromOf(text),
         size: st.size,
         mtimeNs: st.mtimeNs,
         ctimeNs: st.ctimeNs,
         ino: st.ino,
       });
-      stamps.set(cellId, stamp);
+      stamps.set(cellId, supersededBy === undefined ? stamp : { ...stamp, replacedBy: asId(supersededBy) });
+      for (const older of supersedes ?? []) if (asId(older) !== cellId) newer.set(asId(older), cellId);
       if (docType !== undefined) types.set(cellId, docType);
     }
 
-    if (scan > this.docsScan) {
+    const newest = scan > this.docsScan, held = newest ? this.heldBack?.among(read) : undefined;
+    const docs = this.heldBack === undefined ? read : read.filter((d) => (held !== undefined ? !held.has(d.cellId) : !this.held(d.cellId, d.from)));
+    if (docs.length < read.length) {
+      const shown = new Set(docs.map((d) => d.cellId));
+      for (const map of [stamps, types]) for (const id of [...map.keys()]) if (!shown.has(id)) map.delete(id);
+      for (const [old, by] of newer) if (!shown.has(by)) newer.delete(old);
+    }
+    for (const [id, stamp] of stamps) {
+      const by = stamp.replacedBy ?? newer.get(id.replace(/\s+/g, "_"));
+      if (by !== undefined) stamps.set(id, { ...stamp, replacedBy: by });
+    }
+
+    if (newest) {
       this.docsScan = scan;
       this.docs = docs;
       this.docOf = new Map(docs.map((d) => [d.cellId, d]));
       this.seenSince = new Map();
       this.stampMap = stamps;
       this.typeMap = types;
+      this.changedMap = new Map(docs.map((d) => [d.cellId, hourlyEpoch(Number(d.mtimeNs / 1_000_000n))]));
       this.skippedTooLarge = skipped;
+      this.unreadable = unreadable;
       this.skippedVanished = vanished;
       this.datedCount = dated;
     }
@@ -285,7 +278,7 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
   }
 
   *texts(): Iterable<StoredText> {
-    for (const { stored } of this.docs) yield stored;
+    for (const { cellId, from, stored } of this.docs) if (!this.held(cellId, from)) yield stored;
   }
 
   async recallByQuery(query: string): Promise<RecalledBody[]> {
@@ -294,6 +287,7 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
     const out: RecalledBody[] = [];
     for (const d of this.docs) {
       if (out.length >= this.recallCap) break;
+      if (this.held(d.cellId, d.from)) continue;
       if (d.stored.low!.includes(q, d.stored.start) || d.label.toLowerCase().includes(q)) {
         out.push({ cellId: d.cellId, plaintext: d.body, epoch: d.epoch, tier: DEFAULTS.tier });
       }

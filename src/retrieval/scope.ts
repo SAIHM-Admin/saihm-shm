@@ -16,6 +16,7 @@ export interface SelectOpts {
   readonly texts?: boolean;
   readonly until?: number;
   readonly unjudged?: (left: number) => void;
+  readonly rare?: boolean;
 }
 
 export function admitsSafely(scope: Scope | undefined, cellId: string): boolean {

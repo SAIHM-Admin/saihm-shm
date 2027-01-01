@@ -1,4 +1,4 @@
-import { asksOfIt, saysLittle, SMALL, wordsOf } from "./words.js";
+import { asksAtAll, asksOfIt, saysLittle, SMALL, wordsOf } from "./words.js";
 
 interface Span {
   readonly from: number;
@@ -169,8 +169,10 @@ export function undated(text: string, keep: (d: Day) => boolean = () => false): 
 
 const WEEK = ["sunday|sonntag|dimanche|domenica|domingo|zondag", "monday|montag|lundi|luned[ìi]|lunes|segunda(?:-feira)?|maandag", "tuesday|dienstag|mardi|marted[ìi]|martes|ter[çc]a(?:-feira)?|dinsdag", "wednesday|mittwoch|mercredi|mercoled[ìi]|mi[ée]rcoles|quarta(?:-feira)?|woensdag",
   "thursday|donnerstag|jeudi|gioved[ìi]|jueves|quinta(?:-feira)?|donderdag", "friday|freitag|vendredi|venerd[ìi]|viernes|sexta(?:-feira)?|vrijdag", "saturday|samstag|sonnabend|samedi|sabato|s[áa]bado|zaterdag"].map((names) => new RegExp(`^(?:${names})$`, "iu"));
+export const isOfCalendar = (word: string): boolean => MONTH_OF.has(word.toLowerCase()) || WEEK.some((names) => names.test(word));
 const NO_MONTH = new RegExp(`(?<![\\p{L}\\p{N}])(?:(?<week>${WEEK.map((names) => names.source.slice(4, -2)).join("|")}),? (?:the |den |dem |der |le |el |il |de |o |dia |día )*(?<n1>\\d{1,2})(?:st|nd|rd|th|er|e|\\.|°|º)?|the (?<n2>\\d{1,2})(?:st|nd|rd|th)|(?:am|zum|vom|dem|der) (?<n3>\\d{1,2})\\.|(?:le|au|du) (?<n4>\\d{1,2})(?:er)?|(?:il|dal|al|del|el|dia|día) (?<n5>\\d{1,2})[°º]?|de (?<n6>\\d{1,2})e)(?![\\p{L}\\p{N}]|[.,:/-]\\d)`, "giu");
 const NEXT_WORD = /^[\s.]*(\p{L}+)/u, FOLLOWS = new Set("and or at in to from with for till until is are was were am do does did can could will would shall should has have had if when please again we i you he she they it there then what who where why how morning afternoon evening night instead already still off free about regarding concerning because kommt kommen gibt geht arbeitet früh morgens abends matin soir midi vient viene vengono cosa c mattina sera pomeriggio hay mañana tarde noche viene trabaja vem trabalha manhã komt werkt ochtend middag avond".split(" "));
+const MEASURED = /^\s*[%‰°€$£¥]/u;
 const NEAR_DAYS = 45;
 const ASKING = new RegExp(`[?？؟]|(?<!\\p{L})(?:who|whom|whose|what|which|when|where|how|wer|wen|wem|wann|welche\\p{L}?|qui|quoi|quand|où|combien|quel\\p{L}*|chi|cosa|quando|dove|quant\\p{L}+|quién\\p{L}*|qué|cuándo|dónde|cómo|cuánt\\p{L}+|cuál\\p{L}*|quem|onde|wat|wanneer|waar|hoeveel)(?!\\p{L})|^\\P{L}*(?:(?:and|so|und|et|e|y|en|also|alors|allora)\\P{L}+)?(?:is|are|was|were|do|does|did|can|could|has|have|had|show|tell|find|list|give|get|open|check|read|summarize|wie|wo|warum|hat|habe|haben|ist|sind|war|kann|gibt?|zeig|such|finde|comment|donne|cherche|trouve|qu|que|est|montre|che|come|c['’]è|ho|siamo|mostra|dammi|dimmi|cerca|trova|hay|dame|dime|busca|he|muestra|o que|há|tem|hoe|zijn|heb|hebben|heeft|kan|laat|geef|zoek|toon|recap|raconte|racontez|résume|résumez|résumé|montrez|erzähl|erzähle|zeige|fasse|racconta|raccontami|riassumi|riassunto|mostrami|cuéntame|muéstrame|resumen|resumo|conta|vertel|overzicht|samenvatting)(?!\\p{L})`, "iu");
 const VERB_END = /^(?:ge|be|ver|ont|her|aan|af|op|uit|mee|er|ent|an|ab|auf|aus|ein|mit|vor)\p{L}+(?:d|t|en|an)$|iert$/u;
@@ -196,7 +198,7 @@ const CUTS = new RegExp(`${SENTENCES.source}|\\n`, "gu");
 function monthless(query: string, now: number): readonly Day[] {
   const small = query === query.toLowerCase(), asks = asksThere(query);
   return [...query.matchAll(NO_MONTH)].flatMap((m) => {
-    if (!asks(m.index, m.index + m[0].length)) return [];
+    if (!asks(m.index, m.index + m[0].length) || MEASURED.test(query.slice(m.index + m[0].length, m.index + m[0].length + 4))) return [];
     const g = m.groups!, n = +(g["n1"] ?? g["n2"] ?? g["n3"] ?? g["n4"] ?? g["n5"] ?? g["n6"])!, end = m.index + m[0].length, word = NEXT_WORD.exec(query.slice(end, end + 30))?.[1], next = word?.toLowerCase();
     const noun = word !== undefined && word !== next, german = g["n3"] !== undefined || /tag$|woch$|abend$/iu.test(g["week"] ?? ""), begins = !/\p{L}/u.test(query.slice(0, m.index));
     const sure = g["week"] !== undefined ? /(?:st|nd|rd|th|\.)$|(?:the|den|dem|der|de|le|dia) \d{1,2}e?$/iu.test(m[0]) || (noun && !german) || VERB_END.test(next ?? "")
@@ -298,9 +300,12 @@ function distant(query: string, now: number): readonly Day[] {
   for (const m of query.matchAll(ANY_ONE)) add(m, [now + ahead(m) - 7, now + ahead(m) - 7], [now + ahead(m), now + ahead(m)]);
   return out;
 }
+const isLiteral = (query: string, { at, end }: Day): boolean => /["'`“„«‹‘]$/u.test(query.slice(0, at).trimEnd()) && /^["'`”“»›’]/u.test(query.slice(end).trimStart());
 export function daysAsked(query: string, now: number = today()): readonly Day[] {
   const first = leading(query, "query"), whole = daysIn(query), all = [...(first === undefined || whole.some((d) => d.at < first.end) ? whole : [first, ...whole])];
   for (const d of [...monthless(query, now), ...distant(query, now)]) if (!all.some((o) => d.at < o.end + 3 && o.at < d.end + NEXT_TO)) all.push(d);
+  if (all.length > 0 && !asksAtAll(query, all.reduceRight((text, d) => `${text.slice(0, d.at)} ${text.slice(d.end)}`, query), all.map((d) => d.at))) return [];
+  for (let i = all.length - 1; i >= 0; i--) if (isLiteral(query, all[i]!)) all.splice(i, 1);
   const record = all.length === 0 ? null : A_RECORD_OF.exec(query), written = record !== null ? +(record[1] ?? record[2] ?? record[3])! : all.length > 0 && LAST_RECORD.test(query) ? new Date(now * 86_400_000).getUTCFullYear() - 1 : undefined;
   const ofYears = all.length > 0 && OF_ANY_YEAR.test(query), short = !ofYears && all.length > 0 && SHORT_LAST.test(query);
   for (const [i, d] of all.entries()) {
@@ -543,13 +548,18 @@ export function timesOf(asked: readonly Day[], cellId: string, label: string, ye
   return [...daysIn(cellId.slice(cellId.lastIndexOf(":") + 1)), ...said, ...(first === undefined ? [] : inYearOfName(cellId, label, [first], yearly)), ...monthsOf(cellId, label).filter((d) => !(ahead && d.back === true && d.spans.every((s) => !s.year)))];
 }
 export const speaksOf = (asked: readonly Day[], cellId: string, text: string): boolean => [...daysIn(text), ...monthsOf(cellId, text, true)].some((d) => asked.some((q) => isDay(q, d)));
+const SHORT_MONTH = new RegExp(`^[^\\p{L}\\p{N}]*(?<n>${[...MONTH_OF.keys()].filter((name) => name.length <= 4).join("|")})(?:\\.?,?[-_ ](?<y>(?:19|20)\\d\\d)[^\\p{L}\\p{N}]*$|\\.?[^\\p{L}\\p{N}]*$)`, "iu"), SURE_SHORT = /^(?:feb|apr|jun|jul|aug|sept?|oct|okt|nov|dec|dez|déc|avr|févr|juil|janv)$/i;
+function shortMonth(line: string, heading: boolean): readonly Day[] {
+  const m = SHORT_MONTH.exec(line), y = m?.groups!["y"], its = m === null || (y === undefined && !(heading && SURE_SHORT.test(m.groups!["n"]!))) ? undefined : aMonth(y === undefined ? undefined : +y, MONTH_OF.get(m.groups!["n"]!.toLowerCase())!);
+  return its === undefined ? [] : [{ at: 0, end: line.length, spans: [its], whole: true }];
+}
 const MOST_MONTHS = 2_400;
 const bareOf = (text: string, from: number, to: number): boolean => !/[\p{L}\p{N}]/u.test(text.slice(from, Math.min(to, from + 200))) && to - from <= 200;
 export function monthsIn(text: string, start = 0, name = "", now: number = today()): readonly Entry[] {
   const out: (Entry & { to: number })[] = [], tops: (Above | undefined)[] = [], yearAt = yearsAbove(name, yearOf({ from: now, to: now, year: true }));
   let rank = -1;
   for (let at = start; at < text.length && out.length < MOST_MONTHS; ) {
-    const next = text.indexOf("\n", at), end = next < 0 ? text.length : next, line = end - at <= LINE_HEAD ? text.slice(at, end) : "", of = HEADING.exec(text.slice(at, Math.min(end, at + LINE_HEAD)))?.[1]!.length ?? 0, [its] = line === "" ? [] : monthly(line, !(of === 1 && out.length === 0 && bareOf(text, start, at)));
+    const next = text.indexOf("\n", at), end = next < 0 ? text.length : next, line = end - at <= LINE_HEAD ? text.slice(at, end) : "", of = HEADING.exec(text.slice(at, Math.min(end, at + LINE_HEAD)))?.[1]!.length ?? 0, [its = shortMonth(line, of > 0)[0]] = line === "" ? [] : monthly(line, !(of === 1 && out.length === 0 && bareOf(text, start, at)));
     const alone = its !== undefined && !/[\p{L}\p{N}]/u.test(line.slice(its.end));
     if (rank >= 0 && (alone || (of > 0 && (rank === 0 || of <= rank)))) {
       out.at(-1)!.to = at;
@@ -564,7 +574,7 @@ export function monthsIn(text: string, start = 0, name = "", now: number = today
     at = end + 1;
   }
   noReading(out, tops, now);
-  return afterTheTurn(out, tops).filter((e) => TOLD.test(text.slice(e.end, Math.min(e.to, e.end + 1_000))));
+  return afterTheTurn(out, tops).filter((e) => { const its = text.slice(e.end, Math.min(e.to, e.end + 1_000)); return TOLD.test(its) || OF_FIGURES.test(its); });
 }
 const nameOf = (cellId: string): string => cellId.slice(cellId.lastIndexOf(":") + 1);
 export function daysOf(cellId: string, label: string, yearly?: ReadonlySet<string>): readonly Day[] {
@@ -603,6 +613,31 @@ export function yearlyOf(cellIds: Iterable<string>, meant: readonly Day[], quest
     for (const [id, v] of its) if (!named.has(v.year) && !meant.some((q) => q.spans.some((s) => !s.year || canHold(v, all, s.from, now)))) out.add(id);
   }
   return out;
+}
+function ofOneDiary(a: string, b: string): boolean {
+  const [x, y] = [a, b].map((id) => (daysIn(nameOf(id)).some((d) => d.spans.some((s) => s.year && s.from === s.to)) ? undefined : volumeOf(id).of)), isOne = (of: string | undefined): boolean => of === undefined || of === "" || of.search(RECORD) >= 0 || A_DIARY.test(of);
+  return isOne(x) && isOne(y) && (x === y || !x || !y);
+}
+export const isPageOf = (asked: readonly Day[], cellId: string): boolean => daysIn(nameOf(cellId)).some((d) => asked.some((q) => isDay(q, d)));
+export function onOf(asked: readonly Day[], cellId: string, days: readonly Day[]): number | undefined {
+  const its = days.filter((d) => d.aside !== true && asked.some((q) => isDay(q, d))), year = yearInName(nameOf(cellId));
+  return its.flatMap(({ spans }) => [...spans, ...(year === undefined || spans.some((s) => s.year) ? [] : inLikely(spans, year).likely ?? [])].filter((s) => s.year))[0]?.from;
+}
+export const isOlder = (asked: readonly Day[], on: number | undefined, now: number = today()): boolean => on !== undefined && Math.abs(on - now) > RING && asked.length > 0 && !asked.some((d) => d.spans.some((s) => s.year));
+const A_YEAR_APART = 180;
+export function nearestAmong(question: string, order: readonly string[], on: ReadonlyMap<string, number>, now: number = today()): string[] {
+  const its = nearestPlace(question, order, on, now);
+  if (its === undefined || order.indexOf(its.near) <= its.to) return [...order];
+  const out = order.filter((id) => id !== its.near);
+  out.splice(its.to, 0, its.near);
+  return out;
+}
+export function nearestPlace(question: string, order: readonly string[], on: ReadonlyMap<string, number>, now: number = today()): { readonly near: string; readonly to: number } | undefined {
+  const days = daysAsked(question, now), its = order.filter((id) => on.has(id));
+  if (its.length < 2 || days.length === 0 || days.some((d) => d.spans.some((s) => s.year))) return undefined;
+  const far = (id: string): number => Math.abs(on.get(id)! - now), near = its.reduce((best, id) => (far(id) < far(best) ? id : best));
+  const older = order.findIndex((id) => on.has(id) && Math.abs(on.get(id)! - on.get(near)!) > A_YEAR_APART && ofOneDiary(id, near));
+  return older < 0 || order.indexOf(near) < older ? undefined : { near, to: older };
 }
 function inYearOfName(cellId: string, label: string, days: readonly Day[], yearly?: ReadonlySet<string>): readonly Day[] {
   const of = days.length === 0 || yearly?.has(cellId) !== true ? undefined : yearInName(nameOf(cellId)) ?? yearAbove(label.slice(0, Math.max(0, label.slice(0, LINE_HEAD).indexOf(": "))));
@@ -671,7 +706,7 @@ function meantIn(above: Above | undefined, spans: readonly Span[]): readonly Spa
   const far = likely.map((s) => farFromPage(s, about)), least = Math.min(...far);
   return spans.filter((_, i) => far[i] === least);
 }
-const LINE_HEAD = 60, HEADING = /^(?: {1,3}(?=##))?(#{1,6})(?=\s)/, TOLD = /\p{L}{2,}/u, WEEKDAY = new RegExp(`(?<!\\p{L})${WEEKDAYS.slice(0, -"\\s+".length)}(?!\\p{L})`, "giu");
+const LINE_HEAD = 60, HEADING = /^(?: {1,3}(?=##))?(#{1,6})(?=\s)/, TOLD = /\p{L}{2,}/u, IN_NUMBERS = /^(?:[:)\s*_–—-]*\d|[|\s]*\d+[.,/:]\d)/u, OF_FIGURES = /^[^\p{L}\p{N}\n]{0,8}\d{1,2}[.:)|* \t]{1,6}\d+[.,/:]\d/mu, WEEKDAY = new RegExp(`(?<!\\p{L})${WEEKDAYS.slice(0, -"\\s+".length)}(?!\\p{L})`, "giu");
 const OF_YEAR = /(?<![\p{L}\d.,:/-])((?:19|20)\d\d)(?![\p{L}\d/-]|[.,]\d)/gu, MONTH_NAMES = new RegExp(`(?<!\\p{L})(?:${[...MONTH_OF.keys()].join("|")})(?!\\p{L})`, "giu"), PLAN = word("plan|plans|planned|planning|ahead|geplant|planung|prévue?s?|previst[oaie]|previsto|planificado|gepland|planning");
 const ARCHIVE = word("archived?|archives|archiv|archivado|archivo|archivio|arquivo|archief|old|older|former|past|alt|altes|ancien|vecchio|viejo|antigo|oud");
 const THE_YEAR = /(?<![\p{L}\p{N}-])(?:jahr|ann[ée]e|anno|a[ñn]o|jaar)(?=\s+(?:19|20)\d\d(?!\d))/giu;
@@ -883,9 +918,59 @@ function yearsAbove(name: string, here: number): (heading: string, rank: number,
     return above.length === 0 ? named : above.at(-1)!.its;
   };
 }
+const A_NUMBER = new RegExp(`^(?<heading>#{1,6}[ \\t]+)?(?<in>[ \\t]{0,20})(?:[-*•+][ \\t]{1,9})?(?<row>\\|[ \\t]{0,20})?(?<bold>\\*\\*|__)?(?<weekday>${WEEKDAYS}|mar\\.?,?[ \\t]+)?(?<n>0?[1-9]|[12]\\d|3[01])(?<sign>(?:st|nd|rd|th|er|[ºª°])?[.:,)]?(?:\\*\\*|__)?:?)(?=[ \\t]|$|\\|)(?<dash>[ \\t]+[-–—](?=[ \\t]))?(?<rest>.*)`, "iu"), NUMBERS = /^[#|*•+_ \t-]{0,20}(?:\p{L}{2,10}[.,]{0,2}[ \t]{1,2})?(?:0?[1-9]|[12]\d|3[01])(?![\d/]|[:.,]\d)/mu;
+type Numbered = "heading" | "weekday" | "row" | "sign" | "bare";
+const SOME_NUMBERS: Readonly<Record<Numbered, number>> = { heading: 1, weekday: 3, row: 3, sign: 3, bare: 5 };
+const A_TUESDAY = /^[^\p{L}\p{N}]*mar\.?,?[ \t]+\d{1,2}(?![\d/.])/iu;
+const A_UNIT = /^[ \t]*(?:[€$£¥%°×]|(?:kg|g|mg|lbs?|oz|km|m|cm|mm|miles?|l|ml|dl|cl|h|hrs?|hours?|min|minutes?|sec|x|times|mal|fois|veces|volte|vezes|keer|pcs|stk|stück|euro?s?|dollars?|usd|eur|chf|gbp|uhr|am|pm|o['’]clock)(?![\p{L}\p{N}]))/iu;
+const A_DIARYS_DAYS = 15, MANY_DAYS = 7, THESE_DAYS = 7;
+function numberedDays(text: string, start: number, name: string, now: number): ReadonlyMap<number, Day> {
+  const out = new Map<number, Day>();
+  if (text.slice(start).search(NUMBERS) < 0) return out;
+  const named = monthly(nameOf(name), true)[0], all = monthsIn(text, start, name, now).map((e) => ({ from: e.end, to: e.to, of: e.spans[0]! })), months = all.length > 0 || named === undefined || /[\p{L}\p{N}]/u.test(nameOf(name).slice(named.end)) ? all : [{ from: start, to: text.length, of: named.spans[0]! }];
+  const inCode = codeIn(text), found = new Map<Numbered, { readonly at: number; readonly end: number; readonly n: number; readonly of: Span; readonly colon: boolean }[][]>();
+  for (const { from, to, of } of months) {
+    const its = new Map<Numbered, { readonly at: number; readonly end: number; readonly n: number; readonly of: Span; readonly colon: boolean; readonly indent: number }[]>();
+    let dated = false, others = 0;
+    for (let at = from === start ? start : (text.indexOf("\n", from) + 1 || to); at < to && !dated; ) {
+      const next = text.indexOf("\n", at), end = next < 0 ? text.length : next, head = text.slice(at, Math.min(end, at + LINE_HEAD)), m = inCode(at) ? null : A_NUMBER.exec(head), g = m?.groups;
+      if (g === undefined) others += +(/^[^\s#|]/.test(head) && !inCode(at));
+      else {
+        const signed = g["sign"] !== "" || g["dash"] !== undefined || g["bold"] !== undefined, form: Numbered | undefined = g["heading"] !== undefined && g["rest"]!.trim() === "" ? "heading" : g["weekday"] !== undefined ? "weekday" : g["row"] !== undefined ? "row" : signed ? "sign" : g["heading"] !== undefined || A_UNIT.test(g["rest"]!) ? undefined : "bare";
+        if (form === undefined) others++;
+        else {
+          if (!its.has(form)) its.set(form, []);
+          its.get(form)!.push({ at, end: m![0].length - g["rest"]!.length, n: +g["n"]!, of, colon: g["sign"]!.includes(":"), indent: g["in"]!.length });
+        }
+      }
+      dated = /\d/.test(head) && !inCode(at) && !A_TUESDAY.test(head) && leading(head, "entry") !== undefined;
+      at = next < 0 ? to : next + 1;
+    }
+    if (!dated) for (const [form, lines] of its) {
+      const least = lines.reduce((n, l) => Math.min(n, l.indent), Infinity), outer = lines.filter((l) => l.indent === least);
+      if (form !== "bare" || outer.length >= others) {
+        if (!found.has(form)) found.set(form, []);
+        found.get(form)!.push(outer);
+      }
+    }
+  }
+  for (const form of ["heading", "weekday", "row", "sign", "bare"] as const) {
+    const parts = found.get(form) ?? [], inOrder = (lines: typeof parts[number]): boolean => [1, -1].some((sign) => lines.every((l, i) => dayIn(l.of, l.n) !== undefined && (i === 0 || (l.n - lines[i - 1]!.n) * sign >= 0))), isNow = (of: Span, n: number): boolean => { const day = dayIn(of, n); return day !== undefined && nearest([{ at: 0, end: 0, spans: [day] }], now)[0]!.spans.some(({ from }) => from <= now && from >= now - THESE_DAYS); };
+    const counts = (lines: typeof parts[number]): boolean => lines.length < A_DIARYS_DAYS && lines.every((l, i) => l.n === i + 1) && !lines.every((l) => l.colon) && !(lines.length >= MANY_DAYS && isNow(lines.at(-1)!.of, lines.at(-1)!.n));
+    const good = parts.filter(inOrder), isSure = form === "heading" || form === "weekday", sure = good.filter((lines) => lines.length >= SOME_NUMBERS[form] && (isSure || !counts(lines))), lists = isSure ? [] : parts.filter((lines) => lines.length > 2 && counts(lines));
+    if (sure.length === 0 || good.length < 0.9 * parts.length || lists.length > sure.length) continue;
+    for (const { at, end, n, of } of good.flat()) out.set(at, { at: 0, end, spans: [dayIn(of, n)!] });
+    break;
+  }
+  return out;
+}
+function dayIn(of: Span, n: number): Span | undefined {
+  const at = new Date((of.year ? of.from : of.from + Date.UTC(2024, 0, 1) / 86_400_000) * 86_400_000);
+  return dayOf(of.year ? at.getUTCFullYear() : undefined, at.getUTCMonth() + 1, n);
+}
 export function entriesIn(text: string, start = 0, name = "", now: number = today()): readonly Entry[] {
   const out: (Entry & { to: number })[] = [], tops: (Above | undefined)[] = [];
-  const order = orderIn(text, start, name);
+  const order = orderIn(text, start, name), numbered = numberedDays(text, start, name, now);
   const yearAt = yearsAbove(name, yearOf({ from: now, to: now, year: true })), standsUnder = headingsOver(), its: Perhaps[] = [], inCode = codeIn(text);
   const loose: Loose[] = [], parts: number[] = [];
   let open: { readonly rank: number; readonly says: boolean; readonly item: number } | undefined, part = 0, before: Loose | undefined, items: Loose | undefined, ruled = false, blank = true, isBare = false, title = 0, titles = false;
@@ -893,7 +978,8 @@ export function entriesIn(text: string, start = 0, name = "", now: number = toda
     if (open === undefined) return;
     const last = out.at(-1)!;
     last.to = at;
-    if (!TOLD.test(text.slice(last.end, Math.min(at, last.end + 1_000)))) {
+    const says = text.slice(last.end, Math.min(at, last.end + 1_000));
+    if (!TOLD.test(says) && !IN_NUMBERS.test(says)) {
       out.pop(), tops.pop(), its.pop(), parts.pop();
       for (let k = loose.length - 1; k >= 0 && loose[k]!.before > out.length; k--) loose[k]!.before = out.length;
     }
@@ -901,7 +987,7 @@ export function entriesIn(text: string, start = 0, name = "", now: number = toda
   };
   for (let at = start; at < text.length; ) {
     const next = text.indexOf("\n", at), end = next < 0 ? text.length : next, head = text.slice(at, Math.min(end, at + LINE_HEAD)), rank = inCode(at) ? 0 : (HEADING.exec(head)?.[1]!.length ?? 0);
-    const first = /\d/.test(head) ? leading(head, "entry", order) : undefined;
+    const first = /\d/.test(head) ? numbered.get(at) ?? leading(head, "entry", order) : undefined;
     if (title === 0 && head.trim() !== "") title = rank || 7;
     else if (rank > 0 && first === undefined && rank <= title) titles = title < 7;
     if (first !== undefined || (open !== undefined && ((rank > 0 && (open.rank === 0 || rank <= open.rank)) || (open.says && head.trim() === "")))) close(at);
@@ -1225,10 +1311,7 @@ function headingsOver(): (head: string, rank: number, dated: boolean, code: bool
     else if (!A_ROW.test(line)) {
       last = { said: line, indent: indentOf(head), ...(ruled ? { boxed: true as const } : {}), ...(blank || (label?.alone === true && isStrong(label) && HEADS(bare)) ? { alone: true as const } : {}), ...(entries ? {} : { first: true as const }), ...(close && entries ? { close, ...(HEADS(bare) ? {} : { tight: true as const }) } : {}) };
       if (label === undefined || HEADS(bare) || !(last.indent > label.indent || (BULLET.test(line) && !BULLET.test(label.said)) || isText(line) || (label.tight !== true && (!blank || label.soft !== true) && !(BULLET.test(line) && signOf(line) === signOf(label.said))))) label = inner(last);
-      else {
-        if (blank) inner(last);
-        label = BULLET.test(line) || isText(line) ? saysOf(label) : besides(label, line, true);
-      }
+      else label = BULLET.test(line) || isText(line) ? saysOf(label) : besides(label, line, true);
     }
     if (dated) body = day?.lone === true && rank === 0 ? "next" : undefined;
     else if (rank > 0 || (!isOf && line !== "")) body = undefined;

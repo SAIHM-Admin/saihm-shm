@@ -1,3 +1,5 @@
+import { MOST_OTHERS, ON_TOP } from "./part_limits.js";
+export { MOST_OTHERS, ON_TOP } from "./part_limits.js";
 import type { Around, Beside } from "../answer/answer_layer.js";
 import { A_LABEL, codeIn, isMatter, saysOtherYear, UNDERLINE } from "../retrieval/days.js";
 
@@ -17,7 +19,6 @@ export interface Parts extends Partial<Part> {
   readonly own?: Partial<Part> & { readonly kept: number };
   readonly more?: number;
 }
-export const ON_TOP = 1_024;
 
 const gapOf = (where?: string): string => (where === undefined ? "[…]\n" : `[… ${where}]\n`);
 const WHERE = 0.15;
@@ -95,9 +96,12 @@ export function placeOf(text: string, passage: string, { also = [], year, length
   const isIts = ({ line }: Above): boolean => year === undefined || !saysOtherYear(line, year);
   return { passage, at, length: Math.max(passage.length, length), ...(again === true ? { again } : {}), above: () => (its ??= at < 0 ? [] : allAbove(text, at, lines).filter(isIts)), also: also.map(({ passage: other, ...its }) => placeOf(text, other, its)) };
 }
-function whereOf(its: Place, from: number, one?: Place): string | undefined {
-  const above = its.above().filter((h) => h.at < from).reverse().map(({ line }) => quoted(line)), below = above.length === 0 ? [] : [`below ${above.join(" and ")}`];
-  const said = one === undefined || one.above()[0]?.at !== its.above()[0]?.at ? below : [its.at < one.at ? "further up" : "further down", ...below];
+const MAY_NAME = /(?:^|\n)(?:[ \t]{0,12}[-*•+][ \t]+)?(?:(?:\*\*|__)[^\r\n]{1,80}(?:\*\*|__):?|(?=[^\r\n]{0,40}\p{L})[^\r\n]{1,60}:|(?<=\n[ \t]{0,12}\r?\n(?:[ \t]{0,12}[-*•+][ \t]+)?)(?=\p{Lu})[^\r\n.!?;,:]{1,60})[ \t]*(?=\r?\n|$)/u;
+const NAMED_WITHIN = 100_000;
+const mayBeNamed = (text: string, above: readonly Above[], kept: number, from: number): boolean => !above.some(({ at }) => at >= kept) && !above.some(({ line }) => !line.startsWith("#")) && !HAS_ITS_OWN.test(text.slice(from, from + 140)) && MAY_NAME.test(text.slice(Math.max(kept, from - NAMED_WITHIN), from));
+function whereOf(text: string, its: Place, from: number, kept: number, before?: Place, again = false): string | undefined {
+  const all = its.above().filter((h) => h.at < from), above = [...all].reverse().map(({ line }) => quoted(line)), below = above.length === 0 ? [] : [`below ${above.join(" and ")}`];
+  const isTold = (again && before?.above()[0]?.at === its.above()[0]?.at) || (!((its.above()[0]?.at ?? -1) >= from) && mayBeNamed(text, all, kept, from)), said = [...(isTold ? [before !== undefined && its.at < before.at ? "further up" : "further down"] : []), ...below];
   return said.length === 0 ? undefined : said.join(", ");
 }
 const BEGINNING = 0.4;
@@ -124,7 +128,6 @@ export const BYTES: Measure = { size: (text) => Buffer.byteLength(text, "utf8"),
 export const CHARACTERS: Measure = { size: (text) => Array.from(text).length, head: (text, n) => Array.from(text.slice(0, 2 * n)).slice(0, n).join("") };
 
 const LEAST = 80;
-export const MOST_OTHERS = 3;
 
 export function partsOf(text: string, room: number, passage?: string | Place, seen = false, measure: Measure = BYTES, more = 0, onTop: Measure = measure): Parts {
   const { size, head } = measure, first = head(text, room).length, its = typeof passage === "string" ? placeOf(text, passage) : passage;
@@ -133,7 +136,7 @@ export function partsOf(text: string, room: number, passage?: string | Place, se
   if (end <= first) return withOthers(text, { kept: first }, its, more, onTop);
   const kept = seen ? 0 : head(text, Math.floor(room * BEGINNING)).length, left = room - size(text.slice(0, kept)) - size(`\n${gapOf()}`);
   const lead = leading(text, at, Math.floor(left * LEADING)), from = Math.max(kept, size(text.slice(lead, end)) <= left ? lead : at), upTo = (n: number): number => from + head(text.slice(from), Math.max(0, n)).length;
-  const where = whereOf(its, from), costs = where === undefined ? 0 : onTop.size(where) + 1, free = Math.min(costs, more), to = upTo(left - (costs - free));
+  const where = whereOf(text, its, from, kept), costs = where === undefined ? 0 : onTop.size(where) + 1, free = Math.min(costs, more), to = upTo(left - (costs - free));
   return withOthers(text, where === undefined || costs - free > room * WHERE || to < Math.min(upTo(left), end) ? { kept, from, to: upTo(left) } : { kept, from, to, where, ...(free === 0 ? {} : { more: free }) }, its, more, onTop);
 }
 function withOthers(text: string, { kept, from, to, where, more: taken = 0 }: Parts, its: Place, more: number, { size, head }: Measure): Parts {
@@ -155,7 +158,7 @@ function withOthers(text: string, { kept, from, to, where, more: taken = 0 }: Pa
     if (at !== other.at || other === its) continue;
     const below = next(at), i = parts.findIndex((p) => p.from === below), joins = i > 0 && text.slice(end, below).trim() === "";
     if (!joins && parts.length - own === MOST_OTHERS) continue;
-    const told = whereOf(other, at, other.again === true && !joins ? before : undefined), said = told === undefined ? {} : { where: told };
+    const told = whereOf(text, other, at, parts.reduce((n, p) => (p.to <= at ? Math.max(n, p.to) : n), 0), joins ? undefined : before, other.again === true), said = told === undefined ? {} : { where: told };
     if (joins) {
       const costs = size(text.slice(at, parts[i]!.from)) + size(gapOf(told)) - size(gapOf(parts[i]!.where));
       if (costs <= left) { put(i, { from: at, to: parts[i]!.to, ...said }, costs); continue; }

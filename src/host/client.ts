@@ -3,8 +3,8 @@ import { request } from "node:http";
 import { connect } from "node:net";
 import { basename, dirname, isAbsolute } from "node:path";
 import { HOOK_PROJECT_FIELD, forwardableEvent, type HostEventName } from "./event.js";
-import { sanitizeHostReply, serializeHostReply } from "./reply.js";
-import { forwardableSessionStart } from "./session_start_event.js";
+import { hostReply, sanitizeHostReply, serializeHostReply, type HostHookReply } from "./reply.js";
+import { beganWith, forwardableSessionStart, type Began } from "./session_start_event.js";
 import { socketPathProblem } from "./socket_path.js";
 
 export interface HookPlaces {
@@ -29,6 +29,12 @@ export interface HostHookClientOptions {
   readonly monoClock?: () => string | undefined;
   readonly whenDown?: () => string | undefined | Promise<string | undefined>;
   readonly start?: (fresh: boolean) => string | undefined | Promise<string | undefined>;
+  readonly brief?: (began: Began) => Brief | undefined | Promise<Brief | undefined>;
+}
+
+export interface Brief {
+  readonly context?: string | undefined;
+  readonly person?: string | undefined;
 }
 
 export type HostHookClientOutcome =
@@ -211,6 +217,8 @@ export async function runHostHook(opts: HostHookClientOptions): Promise<HostHook
     } catch {
       return "not-an-event";
     }
+    const began = beganWith(payload);
+    if (began?.eventName === "SubagentStart") return tell(opts.output, began, { context: (await opts.brief?.(began))?.context }) ? "written" : "no-reply";
     const forward = forwardableEvent(payload) ?? forwardableSessionStart(payload);
     if (forward === undefined) return "not-an-event";
     if (opts.projectDir !== undefined && opts.places !== undefined && typeof forward["transcript_path"] === "string") {
@@ -222,27 +230,40 @@ export async function runHostHook(opts: HostHookClientOptions): Promise<HostHook
     const eventName = forward["hook_event_name"] as HostEventName | "SessionStart";
     const maxReply = posIntElse(opts.maxReplyBytes, 1024 * 1024);
     const ex = await post(target, path, JSON.stringify(forward), timeoutMs, maxReply, clockToSend(opts.monoClock ?? monoClockId));
-    if (typeof ex === "string") {
-      const told = ex === "unreachable" && eventName !== "PreToolUse" ? await opts.start?.(eventName === "SessionStart" && forward["source"] !== "clear" && forward["source"] !== "compact") : undefined;
-      if (ex === "unreachable" && eventName === "SessionStart" && opts.whenDown !== undefined && forward["source"] !== "clear" && forward["source"] !== "compact") {
-        const said = told ?? (await opts.whenDown());
-        if (typeof said === "string" && said !== "") opts.output.write(`${JSON.stringify({ systemMessage: said })}\n`);
-      }
-      return ex;
+    let person: string | undefined;
+    if (ex === "unreachable" && eventName !== "PreToolUse") {
+      const fresh = eventName === "SessionStart" && forward["source"] !== "clear" && forward["source"] !== "compact", told = await opts.start?.(fresh);
+      if (fresh && opts.whenDown !== undefined) person = told ?? (await opts.whenDown());
     }
-    if (ex.status === 204 || (ex.status === 200 && ex.text.trim() === "")) return "no-reply";
-    if (ex.status !== 200) return "refused-status";
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(ex.text);
-    } catch {
-      return "invalid-reply";
+    const [outcome, reply] = replyIn(ex, eventName, maxReply);
+    if (began === undefined) {
+      if (reply !== undefined) opts.output.write(serializeHostReply(reply));
+      return outcome;
     }
-    const reply = sanitizeHostReply(parsed, eventName, maxReply);
-    if (reply === undefined) return "invalid-reply";
-    opts.output.write(serializeHostReply(reply));
-    return "written";
+    const brief = await (async () => opts.brief?.(began))().catch(() => undefined), both = (...parts: readonly (string | undefined)[]): string => parts.filter((t) => t !== undefined && t !== "").join("\n\n");
+    const context = both(reply?.hookSpecificOutput.additionalContext, brief?.context);
+    return tell(opts.output, began, { person: both(person, brief?.person), context }) && context !== "" ? "written" : outcome;
   } catch {
     return "fault";
   }
+}
+
+function replyIn(ex: Exchange, eventName: HostEventName | "SessionStart", maxReply: number): readonly [HostHookClientOutcome, HostHookReply<string>?] {
+  if (typeof ex === "string") return [ex];
+  if (ex.status === 204 || (ex.status === 200 && ex.text.trim() === "")) return ["no-reply"];
+  if (ex.status !== 200) return ["refused-status"];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(ex.text);
+  } catch {
+    return ["invalid-reply"];
+  }
+  const reply = sanitizeHostReply(parsed, eventName, maxReply);
+  return reply === undefined ? ["invalid-reply"] : ["written", reply];
+}
+
+function tell(output: HostHookClientOptions["output"], { eventName }: Began, { person = "", context = "" }: { readonly person?: string | undefined; readonly context?: string | undefined }): boolean {
+  if (person === "" && context === "") return false;
+  output.write(`${JSON.stringify({ ...(person !== "" ? { systemMessage: person } : {}), ...(context !== "" ? hostReply(eventName, context) : {}) })}\n`);
+  return true;
 }

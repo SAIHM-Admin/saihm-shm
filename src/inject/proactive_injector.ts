@@ -1,7 +1,8 @@
-import { withPool, type Scope, type SelectOpts } from "../retrieval/scope.js";
+import { withPool, type AdmissionOpts, type Scope, type SelectOpts } from "../retrieval/scope.js";
+import { inForce } from "../retrieval/replaced.js";
 import type { Around, InsideHit, Passages, RankRetriever, ScoredHit } from "../answer/answer_layer.js";
-import { asksHeld, dayless, daysAsked, nearest, speaksOf, yearlyOf } from "../retrieval/days.js";
-import { ANSWERS, answering, LONE, LONE_OWN, REPEATS_BESIDE, UNSAID, firstOf, isOf, placed, stemOf } from "../retrieval/inside.js";
+import { asksHeld, dayless, daysAsked, nearest, nearestAmong, nearestPlace, speaksOf, yearlyOf } from "../retrieval/days.js";
+import { ANSWERS, answering, asksInside, LONE, LONE_OWN, REPEATS_BESIDE, UNSAID, firstOf, isOf, placedByYear, stemOf } from "../retrieval/inside.js";
 import type { Things } from "../retrieval/things.js";
 import { asks, asksForOnesOwn, holding, PART, read } from "../retrieval/words.js";
 import type { BodySource } from "../answer/types.js";
@@ -78,6 +79,7 @@ const ONESELF = new RegExp(`^[^\\p{L}]*(?:${[
   "(?:who i am|my details|wer ich bin|qui je suis|quién soy|chi sono|quem sou|wie ik ben)(?!\\p{L})",
 ].join("|")})`, "iu");
 const isOneself = ({ cellId, text }: ScoredHit): boolean => ONESELF.test(cellId.slice(cellId.lastIndexOf(":") + 1).replace(/[-_]+/g, " ")) || (text !== undefined && ONESELF.test(text));
+const TEXTS_SHARE = 0.45;
 const CUE_POOL = 8;
 const WHOLE_POOL = 30;
 const BESIDE_POOL = 12;
@@ -193,6 +195,7 @@ export class ProactiveInjector {
       cueTimeMs?: number;
       tokenEstimate?: TokenEstimate;
       onResult?: (result: InjectionResult) => void;
+      newerOf?: (cellId: string, on: AdmissionOpts) => string | undefined;
     } = {},
   ) {
     this.deriveCue = cfg.deriveCue ?? defaultCueDeriver;
@@ -282,21 +285,22 @@ export class ProactiveInjector {
       },
       maxItems,
     );
-    const scoreOf = new Map<string, number>(), textOf = new Map<string, string>(), passageOf = new Map<string, string>(), aroundOf = new Map<string, Around>(), judged = new Map<string, string>(), ofDay = new Set<string>();
+    const scoreOf = new Map<string, number>(), textOf = new Map<string, string>(), passageOf = new Map<string, string>(), aroundOf = new Map<string, Around>(), judged = new Map<string, string>(), ofDay = new Set<string>(), ofAnother = new Set<string>();
+    const dayOf = new Map<string, number>(), ofMonth = new Set<string>(), keepDay = (h: ScoredHit): void => { if (h.on !== undefined) dayOf.set(h.cellId, h.on); if (h.within === true) ofMonth.add(h.cellId); };
     const repeated = new Set<string>();
     let known = -Infinity;
     let unlooked = false;
     const hurried = (): void => void (unlooked = true);
     const lookInside = async (order: readonly string[], best: number, until: number): Promise<string[]> => {
       if (floor === undefined || this.retriever.inside === undefined || (sought === undefined && told.length === 0)) return [...order];
-      const answers = sought !== undefined && asksHeld(daysAsked(sought)) ? Infinity : Math.max(UNSAID, floor), question = best >= answers ? undefined : sought, toldToo = told.length > 0 && !(known >= answers);
+      const fit = order.filter((id) => !(scoreOf.get(id)! < floor)), answers = this.retriever.everywhere === true || (sought !== undefined && asksInside(sought, fit.map((id) => ({ cellId: id, ofDay: ofDay.has(id), on: dayOf.get(id), within: ofMonth.has(id) })))) ? Infinity : Math.max(UNSAID, floor);
+      const question = best >= answers ? undefined : sought, toldToo = told.length > 0 && !(known >= answers);
       if (question === undefined && told.length === 0) return [...order];
-      const fit = order.filter((id) => !(scoreOf.get(id)! < floor));
       const hits = await this.retriever.inside(question ?? "", { ...selOpts, also: firstOf(fit), told, toldToo, until, unjudged: hurried }).catch((err: unknown) => {
         if (err instanceof SessionClosedError) throw err;
         return [];
       });
-      const { order: all, came } = placed(fit, (id) => scoreOf.get(id)!, hits, floor, asksForOnesOwn(question ?? "") ? LONE_OWN : LONE);
+      const { order: all, came } = placedByYear(question ?? "", fit, (id) => scoreOf.get(id)!, hits, dayOf, floor, asksForOnesOwn(question ?? "") ? LONE_OWN : LONE, ofAnother);
       for (const { cellId, text } of came) textOf.set(cellId, `${textOf.get(cellId) ?? ""} ${text ?? ""}`);
       for (const h of hits) {
         judged.set(h.cellId, `${judged.get(h.cellId) ?? ""} ${h.passage}`);
@@ -316,6 +320,7 @@ export class ProactiveInjector {
     const passages = async (cellIds: readonly string[], until = Infinity): Promise<Passages> => answering(await this.retriever.inside!(sought ?? "", { ...selOpts, among: new Set(cellIds), each: EACH, pool: EACH * cellIds.length, told, toldToo: true, until }));
     let ranked: string[] = [], also: string | undefined;
     const question = head ?? groups[0]![0]!, days = floor === undefined ? [] : daysAsked(question), dated = days.length > 0, another = days.length > 1 || days[0]?.each === true;
+    const labelsBy = (until: number, time: number): number => (until === Infinity || !dated || days.every((d) => d.passing === true) ? Infinity : until - time * TEXTS_SHARE);
     const share = (): void => {
       if (asksHeld(days)) ranked = ranked.filter((id) => ofDay.has(id) || !(scoreOf.get(id)! < BESIDE_A_TIME) || speaksOf(days, id, `${textOf.get(id) ?? ""} ${judged.get(id) ?? ""}`));
       const fit = !dated || !ofDay.has(ranked[0] ?? "") ? [] : ranked.filter((id) => !(scoreOf.get(id)! < floor!));
@@ -324,10 +329,15 @@ export class ProactiveInjector {
         also = besideDay(question, fit, (id) => `${id} ${textOf.get(id) ?? ""} ${passageOf.get(id) ?? ""}`) ?? (asksHeld(days) ? fit.find((id) => isElse(id) && scoreOf.get(id)! >= BESIDE_A_TIME) : days.every((d) => d.passing === true) && asks(dayless(question)) ? fit.find(isElse) : undefined);
       }
       if (also !== undefined) ranked = [ranked[0]!, also, ...ranked.slice(1).filter((id) => id !== also)];
+      if (dayOf.size > 1) {
+        const fits = ranked.filter((id) => !(scoreOf.get(id)! < floor!)), out = nearestAmong(question, fits, dayOf), near = nearestPlace(question, fits, dayOf)?.near;
+        if (near !== undefined && out[1] === near) also = near;
+        ranked = [...out, ...ranked.filter((id) => scoreOf.get(id)! < floor!)];
+      }
     };
     if (several && typeof this.retriever.selectScored === "function") {
       const time = this.cfg.cueTimeMs ?? Infinity;
-      const start = performance.now(), until = start + time, untilEach = start + 1.75 * time;
+      const start = performance.now(), until = start + time, untilEach = start + 1.75 * time, labels = labelsBy(until, time);
       const fits = (s: number): boolean => floor === undefined || !(s < floor);
       const best = groups.map(() => new Map<string, number>()), own = new Map<string, number>();
       const asked: string[] = [], plainly = new Map<string, number>();
@@ -339,6 +349,7 @@ export class ProactiveInjector {
         const hits = has === undefined || !pasted.has(of) ? all : all.filter((h) => !(h.score < floor! + NO_WORD) || h.text === undefined || has(h.text).weight > 0);
         for (const h of hits) if (h.text !== undefined) textOf.set(h.cellId, h.text);
         for (const h of hits) if (h.ofDay === true) ofDay.add(h.cellId);
+        hits.forEach(keepDay);
         for (const h of hits) for (const scores of beside !== undefined && of === own ? [of] : [of, scoreOf]) if (!scores.has(h.cellId) || h.score > scores.get(h.cellId)!) scores.set(h.cellId, h.score);
       };
       const unjudged: (readonly [Map<string, number>, readonly ScoredHit[]])[] = [];
@@ -351,7 +362,7 @@ export class ProactiveInjector {
         else if ("words" in words && hits.length > 0 && hits.every((h) => h.text === undefined)) keep(of, await this.retriever.selectScored!(near(one), { ...selOpts, maxK: pool, pool, ...texts, ...time }), one);
         else {
           keep(of, hits, one);
-          if (of === best[0] && one === groups[0]![0]) for (const h of hits) plainly.set(h.cellId, h.score);
+          if (of === best[0] && one === groups[0]![0]) for (const h of hits) { plainly.set(h.cellId, h.score); if (h.elsewhen === true) ofAnother.add(h.cellId); }
           if (wrong !== undefined && of === best[wrong]) known = Math.max(known, ...hits.map((h) => h.score));
         }
         asked.push(one);
@@ -361,17 +372,17 @@ export class ProactiveInjector {
       try {
         const turns = groups.map((g, i) => [...(i === 0 && head !== undefined ? [[own, head] as const] : []), ...g.map((c) => [best[i]!, c] as const)]);
         for (const [of, one] of inTurn(turns)) {
-          const end = asked.length < groups.length + (head !== undefined ? 1 : 0) ? untilEach : until;
+          const end = Math.min(asked.length < groups.length + (head !== undefined ? 1 : 0) ? untilEach : until, labels);
           if (asked.length > 0 && performance.now() + longest > end) break;
           const pool = of === own && beside !== undefined ? BESIDE_POOL : head !== undefined && of !== own && whole === undefined && cues.length === 1 && performance.now() + (longest * WHOLE_POOL) / CUE_POOL <= end ? WHOLE_POOL : CUE_POOL;
           longest = Math.max(longest, await ask(one, of, pool, end));
         }
         if (whole !== undefined && (alone === true || [...scoreOf.values()].some(fits))) {
           const longer = (whole.length + LABEL_CHARS) / (Math.max(...asked.map((c) => c.length)) + LABEL_CHARS);
-          const pool = (asked.includes(whole) ? [WHOLE_POOL] : [WHOLE_POOL, CUE_POOL]).find((n) => performance.now() + (longest * longer * n) / CUE_POOL <= until);
+          const pool = (asked.includes(whole) ? [WHOLE_POOL] : [WHOLE_POOL, CUE_POOL]).find((n) => performance.now() + (longest * longer * n) / CUE_POOL <= Math.min(until, labels));
           if (pool !== undefined) {
             best.push(new Map());
-            await ask(whole, best.at(-1)!, pool, until);
+            await ask(whole, best.at(-1)!, pool, Math.min(until, labels));
           }
         }
       } catch (err) {
@@ -406,7 +417,7 @@ export class ProactiveInjector {
       }
       const [mine = [], ...others] = lists.map((l) => l.filter(([, s]) => fits(s)));
       ranked = [...(ahead ? [...mine, ...inTurn(others)] : inTurn([mine, ...others])), ...inTurn(lists.map((l) => l.filter(([, s]) => !fits(s))))].map(([id]) => id);
-      ranked = await lookInside([...new Set(ranked)], Math.max(-Infinity, ...plainly.values()), until);
+      ranked = await lookInside([...new Set(ranked)], Math.max(-Infinity, ...[...plainly].filter(([id]) => !ofAnother.has(id)).map(([, s]) => s)), until);
       if (who !== undefined && ranked.indexOf(who) > 1) ranked = [ranked[0]!, who, ...ranked.slice(1).filter((id) => id !== who)];
       share();
       if (around !== undefined && !hint && this.retriever.things !== undefined) {
@@ -419,18 +430,26 @@ export class ProactiveInjector {
         }
       }
     } else if (floor !== undefined) {
-      const until = performance.now() + (this.cfg.cueTimeMs ?? Infinity), scored = await this.retriever.selectScored!(cue, { ...selOpts, ...(dated ? { texts: true } : {}), ...(until !== Infinity ? { until, unjudged: hurried } : {}) });
+      const time = this.cfg.cueTimeMs ?? Infinity, until = performance.now() + time;
+      const scored = await this.retriever.selectScored!(cue, { ...selOpts, ...(dated ? { texts: true } : {}), ...(until !== Infinity ? { until: Math.min(until, labelsBy(until, time)), unjudged: hurried } : {}) });
       ranked = scored.map((h) => h.cellId);
       for (const h of scored) {
         if (!scoreOf.has(h.cellId)) scoreOf.set(h.cellId, h.score);
         if (h.text !== undefined) textOf.set(h.cellId, h.text);
         if (h.ofDay === true) ofDay.add(h.cellId);
+        keepDay(h);
+        if (h.elsewhen === true) ofAnother.add(h.cellId);
       }
       if (wrong !== undefined) known = scored[0]?.score ?? known;
-      ranked = await lookInside([...new Set(ranked)], scored[0]?.score ?? -Infinity, until);
+      ranked = await lookInside([...new Set(ranked)], scored.find((h) => h.elsewhen !== true)?.score ?? -Infinity, until);
       share();
     } else {
       ranked = await this.retriever.select(cue, selOpts);
+    }
+    if (this.cfg.newerOf !== undefined) {
+      const fits = ranked.filter((id) => floor === undefined || !(scoreOf.get(id)! < floor)), now = inForce(fits.map((cellId) => ({ cellId, score: scoreOf.get(cellId) })), (id) => { const cellId = this.cfg.newerOf!(id, selOpts); return cellId === undefined ? undefined : { cellId, score: scoreOf.get(cellId) }; }, maxItems);
+      for (const { cellId, score } of now) if (score !== undefined) scoreOf.set(cellId, score);
+      ranked = [...now.map(({ cellId }) => cellId), ...ranked];
     }
     const seen = new Set<string>();
     const candidates: { id: string; rank: number }[] = [];

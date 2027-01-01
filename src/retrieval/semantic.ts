@@ -127,6 +127,10 @@ export interface RankedHit {
   readonly retiredBy?: string;
   readonly matched?: MatchProvenance;
   readonly score?: number;
+  readonly ofDay?: true;
+  readonly on?: number;
+  readonly elsewhen?: true;
+  readonly within?: true;
   readonly ingestEpoch?: number;
 }
 
@@ -140,6 +144,7 @@ export interface SelectConfig {
   readonly excludeRetired?: boolean;
   readonly scope?: Scope;
   readonly words?: ReadonlyMap<string, number>;
+  readonly rare?: boolean;
   readonly queryVector?: QueryVector;
 }
 
@@ -153,9 +158,9 @@ export const DEFAULT_SELECT: SelectConfig = { maxK: 10, minK: 1, strategy: "none
 export class SemanticRetriever {
   private fenced = false;
   readonly name: string;
-  private readonly idfByToken?: Map<string, number>;
+  private idfByToken?: Map<string, number>;
   private readonly termSelection: number;
-  private readonly idfUnseen: number = 0;
+  private idfUnseen: number = 0;
   private nextId: number;
 
   private constructor(
@@ -174,15 +179,18 @@ export class SemanticRetriever {
     this.nextId = maxId + 1;
     const sel = cfg.lexicalTermSelection;
     this.termSelection = Number.isFinite(sel) && (sel as number) > 0 && (sel as number) < 1 ? (sel as number) : 0;
-    if (cfg.lexicalScoring === "idf" || this.termSelection > 0) {
-      const df = new Map<string, number>();
-      for (const row of byId.values()) for (const t of row.tokens) df.set(t, (df.get(t) ?? 0) + 1);
-      const N = byId.size;
-      const idf = new Map<string, number>();
-      for (const [t, d] of df) idf.set(t, Math.log((N - d + 0.5) / (d + 0.5) + 1));
-      this.idfByToken = idf;
-      this.idfUnseen = Math.log((N + 0.5) / 0.5 + 1);
-    }
+    if (cfg.lexicalScoring === "idf" || this.termSelection > 0) this.weighTokens();
+  }
+
+  private weighTokens(): ReadonlyMap<string, number> {
+    if (this.idfByToken !== undefined) return this.idfByToken;
+    const df = new Map<string, number>();
+    for (const row of this.byId.values()) for (const t of row.tokens) df.set(t, (df.get(t) ?? 0) + 1);
+    const N = this.byId.size;
+    const idf = new Map<string, number>();
+    for (const [t, d] of df) idf.set(t, Math.log((N - d + 0.5) / (d + 0.5) + 1));
+    this.idfUnseen = Math.log((N + 0.5) / 0.5 + 1);
+    return (this.idfByToken = idf);
   }
 
   static async build(
@@ -494,7 +502,7 @@ export class SemanticRetriever {
   async selectDetailed(query: string, opts?: Partial<SelectConfig>): Promise<RankedHit[]> {
     this.assertOpen("selectDetailed");
     const cfg: SelectConfig = { ...DEFAULT_SELECT, ...opts };
-    const arr = cfg.words !== undefined ? await this.rankByWords(query, cfg.words, cfg) : await this.rankScored(query, cfg.asOfEpoch, cfg.scope, cfg.excludeRetired, cfg.queryVector);
+    const arr = cfg.words !== undefined ? await this.rankByWords(query, cfg.words, cfg) : await this.rankScored(query, cfg.asOfEpoch, cfg.scope, cfg.excludeRetired, cfg.queryVector, cfg.rare);
     const seen = new Set<string>();
     const distinct: ScoredRow[] = [];
     for (const x of arr) {
@@ -601,7 +609,7 @@ export class SemanticRetriever {
 
   private async rankByWords(query: string, words: ReadonlyMap<string, number>, cfg: SelectConfig): Promise<ScoredRow[]> {
     if (words.size === 0) return [];
-    const place = new Map((await this.rankScored(query, cfg.asOfEpoch, cfg.scope, cfg.excludeRetired, cfg.queryVector)).map((x, i) => [x.id, i])), held = holding(words), arr: ScoredRow[] = [];
+    const place = new Map((await this.rankScored(query, cfg.asOfEpoch, cfg.scope, cfg.excludeRetired, cfg.queryVector, cfg.rare)).map((x, i) => [x.id, i])), held = holding(words), arr: ScoredRow[] = [];
     for (const row of this.byId.values()) {
       if (!this.admitted(row, cfg)) continue;
       let score = held(row.words).weight;
@@ -612,7 +620,7 @@ export class SemanticRetriever {
     return arr.sort((a, b) => b.score - a.score || at(a) - at(b) || this.tiebreak(a.id, b.id));
   }
 
-  private async rankScored(query: string, asOfEpoch?: number, scope?: Scope, excludeRetired?: boolean, queryVector?: QueryVector): Promise<ScoredRow[]> {
+  private async rankScored(query: string, asOfEpoch?: number, scope?: Scope, excludeRetired?: boolean, queryVector?: QueryVector, rare = this.cfg.lexicalScoring === "idf"): Promise<ScoredRow[]> {
     let q0: Float32Array;
     if (queryVector !== undefined) {
       if (queryVector.modelId !== this.embedder.modelId) {
@@ -651,11 +659,11 @@ export class SemanticRetriever {
     this.rankInto(rrf, denseC);
 
     if (qtok.size > 0) {
-      const useIdf = this.cfg.lexicalScoring === "idf" && this.idfByToken !== undefined;
+      const weights = rare ? this.weighTokens() : undefined;
       const lex: Scored[] = [];
       for (const row of this.byId.values()) {
         if (within && !within(row.id)) continue;
-        const score = useIdf ? idfOverlap(qtok, row.tokens, this.idfByToken!) : overlap(qtok, row.tokens);
+        const score = weights !== undefined ? idfOverlap(qtok, row.tokens, weights) : overlap(qtok, row.tokens);
         if (score > 0) lex.push({ id: row.id, score });
       }
       for (const h of lex) inLexical.add(h.id);

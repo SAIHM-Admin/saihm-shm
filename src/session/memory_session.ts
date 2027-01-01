@@ -21,9 +21,10 @@ import { CorpusWarmer, type WarmOptions, type WarmResult } from "../answer/corpu
 import type { BodySource, ServeStep } from "../answer/types.js";
 import { bodiesNow, type BodyNow } from "../answer/bodies_now.js";
 import type { RankRetriever } from "../answer/answer_layer.js";
-import type { RerankingRankRetriever } from "../rerank/reranking_select.js";
-import { composeLeverStack, type LeverStackDeps } from "../tuning/lever_stack.js";
-import { only, passagesOn } from "../retrieval/inside.js";
+import type { PassageSource, RerankingRankRetriever } from "../rerank/reranking_select.js";
+import { composeLeverStack, type LeverStackDeps, type PathLevers } from "../tuning/lever_stack.js";
+import { only, passagesOn, type Passage } from "../retrieval/inside.js";
+import { inForceFor, nameKey, replacedBy } from "../retrieval/replaced.js";
 import {
   ThreadLifecycleRankRetriever,
   parseLifecycle,
@@ -66,7 +67,7 @@ import type { FingerprintScope } from "../standing/content_fingerprint.js";
 import type { LabelLookup } from "../rerank/reranking_retriever.js";
 import { parseLabel, sourceHash } from "../ingest/parse.js";
 import type { IngestStats, Namespace } from "../ingest/types.js";
-import { scopeFrom, withLineage, composeScopes, type Scope, type ScopeSpec } from "../retrieval/scope.js";
+import { scopeFrom, withLineage, composeScopes, type AdmissionOpts, type Scope, type ScopeSpec } from "../retrieval/scope.js";
 import { isDerivedLabel } from "../derived/codec.js";
 import { assembleThread, type ThreadAccount } from "../assemble/thread.js";
 import { assembleHistory, epochsFromHits, type HistoryReport } from "../history/answerable.js";
@@ -1842,7 +1843,12 @@ class VersionKeeper implements VersionView {
   }
 }
 
+const MOST_PATHS = 16;
+
 export class MemorySession {
+  private pathBy: ((levers: PathLevers) => RankRetriever) | undefined;
+  private passageSource: PassageSource | undefined;
+  private readonly paths = new Map<string, RankRetriever>();
   private watcher: IndexWatcher | undefined;
   private versions: VersionKeeper | undefined;
   private withheldNow = new Set<string>();
@@ -2035,7 +2041,7 @@ export class MemorySession {
         ...(r.ingestEpoch > 0 ? { ingestEpoch: r.ingestEpoch } : {}),
         namespace: label === undefined ? "unknown" : parseLabel(label).namespace,
         ...(thread !== undefined ? { thread } : {}),
-        ...(r.supersededBy !== undefined ? { supersededBy: r.supersededBy } : {}),
+        ...((by) => (by !== undefined ? { supersededBy: by } : {}))(r.supersededBy ?? this.newerOf(r.cellId)?.cellId),
         ...(r.retiredBy !== undefined ? { retiredBy: r.retiredBy } : {}),
         ...(r.derived === true ? { derived: true as const } : {}),
       };
@@ -2129,7 +2135,7 @@ export class MemorySession {
   }
 
   proactiveInjector(
-    cfg: { budget?: InjectionBudget; deriveCue?: CueDeriver; cueTimeMs?: number; relevanceFloor?: number; tokenEstimate?: TokenEstimate; onResult?: (result: InjectionResult) => void; bodyNow?: BodyNow } = {},
+    cfg: { budget?: InjectionBudget; deriveCue?: CueDeriver; cueTimeMs?: number; relevanceFloor?: number; tokenEstimate?: TokenEstimate; onResult?: (result: InjectionResult) => void; bodyNow?: BodyNow; levers?: PathLevers } = {},
   ): ProactiveInjector {
     const audit = this.audit;
     const onResult =
@@ -2140,7 +2146,8 @@ export class MemorySession {
             cfg.onResult?.(result);
           };
     const bodies = cfg.bodyNow === undefined ? this.bodies : bodiesNow(this.bodies, cfg.bodyNow);
-    return new ProactiveInjector(this.answerRetriever, bodies, { ...cfg, ...(onResult !== undefined ? { onResult } : {}) });
+    const { levers, ...rest } = cfg;
+    return new ProactiveInjector(levers === undefined ? this.answerRetriever : this.retrieverBy(levers), bodies, { newerOf: (id, on) => this.newerOf(id, on)?.cellId, ...rest, ...(onResult !== undefined ? { onResult } : {}) });
   }
 
   get auditTrail(): AuditTrail | undefined {
@@ -2660,6 +2667,40 @@ export class MemorySession {
 
   noteOwnWrite(receipt: { readonly cellId: string; readonly seq?: string; readonly commitment?: string }): void {
     this.changeFollower?.noteOwnWrite(receipt);
+  }
+
+  _attachPaths(by: (levers: PathLevers) => RankRetriever, passages: PassageSource | undefined): void {
+    this.pathBy = by;
+    this.passageSource = passages;
+  }
+
+  passagesByWords(question: string, wanted: Parameters<PassageSource>[1], opts?: AdmissionOpts): readonly Passage[] {
+    return this.passageSource?.(question, wanted, opts) ?? [];
+  }
+
+  idsByName(): (name: string) => string | undefined {
+    let loose: ReadonlyMap<string, string> | undefined;
+    return (name) => {
+      const id = name.trim();
+      if (id === "" || this.labelMap.has(id)) return id === "" ? undefined : id;
+      loose ??= new Map([...this.labelMap.keys()].map((its) => [nameKey(its), its]));
+      return loose.get(nameKey(id));
+    };
+  }
+
+  newerOf(cellId: string, opts: AdmissionOpts = {}): RankedHit | undefined {
+    const idOf = this.idsByName(), now = inForceFor(cellId, (id) => idOf(this.stampLookup(id).replacedBy ?? "") ?? replacedBy(this.labelMap.get(id) ?? "", (name) => { const other = idOf(name); return other === id ? undefined : other; }));
+    return now === undefined ? undefined : this.retriever.hitsOf(new Set([now]), opts)[0];
+  }
+
+  retrieverBy(levers: PathLevers): RankRetriever {
+    const key = JSON.stringify(Object.entries(levers).filter(([, v]) => v !== undefined).sort(([a], [b]) => (a < b ? -1 : 1)));
+    if (key === "[]" || this.pathBy === undefined) return this.answerRetriever;
+    const known = this.paths.get(key), path = known ?? this.pathBy(levers);
+    this.paths.delete(key);
+    this.paths.set(key, path);
+    if (this.paths.size > MOST_PATHS) this.paths.delete(this.paths.keys().next().value!);
+    return path;
   }
 
   _attachVersions(keeper: VersionKeeper): void {
@@ -4783,6 +4824,7 @@ async function openMemorySessionLocked(opts: OpenMemorySessionOptions, plan: Sta
   session._attachOwnReads(byId, "reason" in ownPlan ? ownPlan.reason : "");
   session._attachWarmStart(opts.warmStart !== undefined && "identity" in warmStartPlan ? { client: opts.warmStart, ...warmStartPlan } : undefined, "reason" in warmStartPlan ? warmStartPlan.reason : "");
   session._attachVersions(versionKeeper);
+  session._attachPaths((levers) => composeLeverStack(stackDeps, { ...opts, ...levers }).retriever, stackDeps.passages);
 
   const changeIdentity = opts.agentIdHash ?? opts.port.agentIdHash;
   if (opts.changeFeed === undefined || opts.changeFeed === false) {

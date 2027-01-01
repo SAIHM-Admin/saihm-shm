@@ -40,6 +40,28 @@ export function parseSessionStartEvent(payload: unknown): SessionStartEvent | un
   };
 }
 
+export const MOST_TOLD_BYTES = 4_000;
+export const HELPER_TOLD_BYTES = 2_000;
+
+export interface Began {
+  readonly eventName: "SessionStart" | "SubagentStart";
+  readonly source: SessionStartSource;
+  readonly whose?: string;
+  readonly session?: string;
+}
+
+export function beganWith(payload: unknown): Began | undefined {
+  const eventName = isPlainObject(payload) ? own(payload, "hook_event_name") : undefined;
+  if (!isPlainObject(payload) || (eventName !== "SessionStart" && eventName !== "SubagentStart")) return undefined;
+  const src = own(payload, "source"), session = own(payload, "session_id"), ids = [own(payload, "session_id"), own(payload, "agent_id")].filter((id) => typeof id === "string" && id !== "");
+  return {
+    eventName,
+    source: typeof src === "string" && KNOWN_SOURCES.has(src) ? (src as SessionStartSource) : "unknown",
+    ...(ids.length > 0 ? { whose: ids.join(" ") } : {}),
+    ...(typeof session === "string" && session !== "" ? { session } : {}),
+  };
+}
+
 export function forwardableSessionStart(payload: unknown): Record<string, unknown> | undefined {
   if (!isPlainObject(payload) || own(payload, "hook_event_name") !== "SessionStart") return undefined;
   const out: Record<string, unknown> = {};

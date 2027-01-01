@@ -44,11 +44,21 @@ export interface HostHookArrival {
 
 export type HostChannel = "turn" | "action";
 
+export interface HostTurn {
+  readonly maxItems?: number;
+  readonly maxBytes?: number;
+  readonly moreBytes?: number;
+  readonly scope?: Scope;
+  readonly enabled?: boolean;
+}
+
 export interface HostHookAdapterOptions {
   readonly admitSession: SessionAdmission;
-  readonly assemble: (cue: string, budget: InjectionBudget, scope: Scope | undefined, channel: HostChannel) => Promise<InjectionResult>;
+  readonly assemble: (cue: string, budget: InjectionBudget, scope: Scope | undefined, channel: HostChannel, sessionId?: string) => Promise<InjectionResult>;
   readonly wholeMemory?: (cellId: string) => string | undefined;
-  readonly turn?: { readonly maxItems?: number; readonly maxBytes?: number; readonly moreBytes?: number; readonly scope?: Scope; readonly enabled?: boolean };
+  readonly notesIn?: string;
+  readonly turn?: HostTurn;
+  readonly turnFor?: (sessionId: string | undefined) => HostTurn | undefined;
   readonly action?: { readonly maxItems?: number; readonly maxBytes?: number; readonly moreBytes?: number; readonly scope?: Scope; readonly enabled?: boolean; readonly cue?: ActionCueOptions };
   readonly overfetch?: number;
   readonly windows?: number;
@@ -318,7 +328,7 @@ export function promptReplyFraming(o: {
   type Audit = Pick<AuditFacts, "cleared" | "floor" | "suppressed" | "windowKnown" | "maxBytes">;
   const fewest: Audit = { cleared: 1, floor: o.relevanceFloor, suppressed: 0, windowKnown: true, maxBytes: o.maxBytes };
   const bytesOf = (text: string, cut: number, id = cellId, a: Audit = fewest): number => {
-    const ctx = buildInjectionContext([{ cellId: id, plaintext: modelSafeText(text), epoch: 0, tier: "memory", partial: cut > 0 }]);
+    const ctx = buildInjectionContext([{ cellId: id, plaintext: modelSafeText(text), epoch: 0, tier: "memory", partial: cut > 0 }], o.notes === undefined ? undefined : modelSafeText(o.notes));
     const audit = auditLine({ channel: "turn", shown: 1, scopeName: undefined, ...a, cut, neutralized: ctx.neutralized, dropped: 0 });
     return Buffer.byteLength(`${audit}\n${ctx.prompt}`, "utf8");
   };
@@ -340,6 +350,7 @@ export class HostHookAdapter {
   private readonly held = new WeakMap<object, (finished: boolean) => void>();
   private readonly asked = new Map<string, number>();
   private readonly maxWindows: number;
+  private readonly folder?: string;
   private readonly overfetch: number;
   private readonly compactCountOf: CompactCountOf;
   private readonly conversationOf: ConversationOf | undefined;
@@ -347,6 +358,7 @@ export class HostHookAdapter {
 
   constructor(private readonly opts: HostHookAdapterOptions) {
     this.maxWindows = posIntElse(opts.windows, DEFAULT_HOST_WINDOWS);
+    if (opts.notesIn !== undefined) this.folder = modelSafeText(opts.notesIn);
     this.deadlineMs = hostDeadlineMs(opts.deadlineMs);
     this.overfetch = Math.min(posIntElse(opts.overfetch, DEFAULT_HOST_OVERFETCH), MAX_HOST_ITEMS);
     if (opts.compactCountOf !== undefined) {
@@ -361,6 +373,16 @@ export class HostHookAdapter {
       const conversation = new TranscriptConversation();
       this.conversationOf = (p, s, asking) => conversation.now(p, s, asking);
     }
+  }
+
+  private turnOf(sessionId: string | undefined): HostTurn | undefined {
+    let its: HostTurn | undefined;
+    try {
+      its = this.opts.turnFor?.(sessionId);
+    } catch {
+      its = undefined;
+    }
+    return its === undefined ? this.opts.turn : { ...this.opts.turn, ...its };
   }
 
   async handle(payload: unknown, arrival?: HostHookArrival): Promise<HostHookReply | undefined> {
@@ -417,7 +439,7 @@ export class HostHookAdapter {
         ...(event.agentId !== undefined ? { agentId: event.agentId } : {}),
         ...(event.agentType !== undefined ? { agentType: event.agentType } : {}),
       };
-      const cfg = channel === "turn" ? this.opts.turn : this.opts.action;
+      const cfg: HostTurn | undefined = channel === "turn" ? this.turnOf(event.sessionId) : this.opts.action;
       if (cfg?.enabled === false) { observe({ ...base, ...who, outcome: "off", reason: "disabled" }); return undefined; }
       const scope = cfg?.scope;
       if (channel === "action" && scope === undefined) { observe({ ...base, ...who, outcome: "off", reason: "no-scope" }); return undefined; }
@@ -438,7 +460,7 @@ export class HostHookAdapter {
       const deadlineAt = Math.min(t0 + this.deadlineMs, replyBy);
       if (performance.now() > deadlineAt) { observe({ ...scoped, outcome: "silent", reason: "late" }); return undefined; }
       const fetchItems = Math.max(this.overfetch, Math.min(posIntElse(cfg?.maxItems, channel === "turn" ? DEFAULT_HOST_TURN_ITEMS : DEFAULT_HOST_ACTION_ITEMS), MAX_HOST_ITEMS));
-      const raw = await beforeDeadline(this.opts.assemble(cue, { maxItems: fetchItems }, scope, channel), deadlineAt);
+      const raw = await beforeDeadline(this.opts.assemble(cue, { maxItems: fetchItems }, scope, channel, event.sessionId), deadlineAt);
       if (raw === LATE || performance.now() > deadlineAt) { observe({ ...scoped, outcome: "silent", reason: "late" }); return undefined; }
       const renderable = raw.injected.filter((m) => m.cellId !== "");
       const counts = {
@@ -579,7 +601,7 @@ export class HostHookAdapter {
           counted.push(isWhole && shownText === text ? whole : undefined);
           return [{ cellId: fenceSafeId(m.cellId), plaintext: shownText, epoch: m.epoch, tier: m.tier, partial: m.partial || !isWhole }];
         });
-        const ctx = buildInjectionContext(bodies), cut = parts.size;
+        const ctx = buildInjectionContext(bodies, this.folder), cut = parts.size;
         const audit = auditLine({
           channel, shown: list.length, scopeName: scope?.name, cleared: renderable.length, floor: raw.relevanceFloor, suppressed: decision.suppressed.length,
           windowKnown: windowId !== undefined, cut, maxBytes: more === 0 ? maxBytes : maxBytes + free, neutralized: ctx.neutralized, dropped: raw.injected.length - renderable.length,
