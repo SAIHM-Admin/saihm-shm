@@ -5,6 +5,7 @@ export interface ParsedDocument {
   readonly frontmatter: ReadonlyMap<string, string>;
   readonly metadata: ReadonlyMap<string, string>;
   readonly keys: ReadonlyMap<string, string>;
+  readonly sources: readonly string[];
   readonly body: string;
 }
 
@@ -14,21 +15,42 @@ const BLOCK_SCALAR = /^[>|](?:[+-]?[1-9]?|[1-9][+-])(?:[ \t]+#.*)?$/;
 
 const NOT_TEXT = /^-(?:\s|$)|^[[{]|^[^\s"'][^:]*:(?:\s|$)|^(?:"[^"]*"|'[^']*')[ \t]*:(?:\s|$)/;
 
-const LISTS: ReadonlySet<string> = new Set(["sources", "mentions", "supersedes", "superseded_by"]);
+const A_DASH = /^-(?:\s+|$)/;
+
+export const SOURCE_KEYS: readonly string[] = ["sources", "source", "made_from", "derived_from", "drawn_from", "based_on"];
+const LISTS: ReadonlySet<string> = new Set([...SOURCE_KEYS, "free_of", "mentions", "supersedes", "superseded_by", "replaced_by"]);
 const BELOW: ReadonlySet<string> = new Set([...LISTS, "type", "kind", "status"]);
 
-const KNOWN: ReadonlySet<string> = new Set([METADATA_BLOCK, "description", "title", "name", "type", "kind", "status", "thread", "date", "updated", ...LISTS]);
+const KNOWN: ReadonlySet<string> = new Set([METADATA_BLOCK, "description", "title", "name", "type", "kind", "status", "thread", "date", "updated", "archived", "active", "expires", "expired", "valid_until", ...LISTS]);
 const keyOf = (written: string): string => {
-  const low = written.toLowerCase();
-  return KNOWN.has(low) ? low : low === "superseded-by" || low === "supersededby" ? "superseded_by" : written;
+  const low = written.toLowerCase().replace(/-/g, "_");
+  return KNOWN.has(low) ? low : low === "supersededby" ? "superseded_by" : written;
 };
+function named(key: string, times: readonly (readonly string[])[]): string {
+  const values = times.map(([written, ...below]) => [valueOf(key, written!), ...below.map((line) => line.trim().replace(A_DASH, "").replace(/(?:^|\s)#.*$/, ""))].filter((line) => line !== "" && line !== "[" && line !== "]").join(", ")).filter((v) => v !== "");
+  return values.length < 2 ? values[0] ?? "" : values.map((v) => v.replace(/^\[(?!\[)([\s\S]*)\]$/, "$1")).join(", ");
+}
+
+function sourcesOf(lines: readonly string[]): readonly string[] {
+  const items: string[][] = [[]];
+  for (const line of lines) {
+    if (A_DASH.test(line)) items.push([]);
+    items.at(-1)!.push(line.replace(A_DASH, ""));
+  }
+  return items.map(([first = "", ...more]) => bare(uncommented(` ${[...(BLOCK_SCALAR.test(first) ? [] : [first]), ...more].join("\n")}`, /\s/).replace(/\\\n/g, "").trim())).filter((item) => item !== "");
+}
+function bare(item: string): string {
+  const all = unquoted(item);
+  return all !== item ? all : (A_LIST.test(item) ? item.slice(1, -1) : item).replace(/"[^"\\]*(?:\\[^][^"\\]*)*"/g, (its) => `"${unquote(its)}"`).replace(/(?<![^\s,[({:-])'(?:[^']|'')*'(?![^\s,\])}])/g, (its) => `'${unquote(its)}'`).trim();
+}
+const A_LIST = /^\[(?!\[[^[])(?![^[\]]*\][([])[\s\S]*\]$/;
 
 const STAMP_KEYS = ["thread", "status", "kind", "conventionVersion", "convention-version"] as const;
 
 export function parseFrontmatter(text: string): ParsedDocument {
   const src = text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
   const m = /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/.exec(src);
-  if (!m) return { frontmatter: new Map(), metadata: new Map(), keys: new Map(), body: src };
+  if (!m) return { frontmatter: new Map(), metadata: new Map(), keys: new Map(), sources: [], body: src };
   const fm = new Map<string, string>();
   const meta = new Map<string, string>();
   let inMeta = false;
@@ -45,37 +67,47 @@ export function parseFrontmatter(text: string): ParsedDocument {
     const quote = lines[0]?.[0];
     return (quote === '"' || quote === "'") && !(lines.at(-1)!.endsWith(quote) && (lines.length > 1 || lines[0]!.length > 1));
   };
-  let list: { readonly into: Map<string, string>; readonly key: string; readonly indent: number } | undefined;
+  const lists = new Map<Map<string, string>, Map<string, string[][]>>([[fm, new Map()], [meta, new Map()]]);
+  let list: { readonly lines: string[]; readonly indent: number; dash: number; open: boolean } | undefined;
+  const put = (into: Map<string, string>, key: string, value: string, written: string, indent: number): void => {
+    into.set(key, value);
+    if (!BELOW.has(key)) return;
+    const all = lists.get(into)!, lines = [written], times = all.get(key);
+    if (times === undefined) all.set(key, [lines]);
+    else times.push(lines);
+    list = { lines, indent, dash: /^(?:#(?:\s|$)|$)/.test(written) ? Infinity : -1, open: written.startsWith("[") && !written.includes("]") };
+  };
   for (const line of (m[1] ?? "").replace(/\r(?!\n)|[\u2028\u2029]/g, " ").split(/\r?\n/)) {
     if (list !== undefined) {
       const item = line.trim(), indent = line.length - line.trimStart().length;
-      if (item === "" || indent > list.indent || (indent === list.indent && /^(?:-(?:\s|$)|\])/.test(item))) {
-        const said = item.replace(/^-(?:\s+|$)/, "").replace(/(?:^|\s)#.*$/, ""), before = list.into.get(list.key)!;
-        if (said !== "") list.into.set(list.key, /^$|[[,]$/.test(before) || /^[\],]/.test(said) ? `${before}${said}` : `${before}, ${said}`);
+      if (item.startsWith("#") && indent <= list.indent) continue;
+      if (list.open || item === "" || indent > list.indent || (indent === list.indent && /^(?:-(?:\s|$)|\])/.test(item))) {
+        list.open &&= !item.includes("]");
+        if (A_DASH.test(item) && list.dash === Infinity) list.dash = indent;
+        list.lines.push(A_DASH.test(item) && indent > list.dash ? ` ${item}` : item);
         continue;
       }
       list = undefined;
     }
-    const kv = /^([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t]*(.*)$/.exec(line);
+    const kv = /^(["']?)([A-Za-z_][A-Za-z0-9_-]*)\1[ \t]*:[ \t]*(.*)$/.exec(line);
     if (kv) {
-      const key = keyOf(kv[1]!);
-      const written = (kv[2] ?? "").trim();
+      const key = keyOf(kv[2]!);
+      const written = (kv[3] ?? "").trim();
       const block = key === "description" && BLOCK_SCALAR.test(written);
       const commented = key === "description" && written.startsWith("#");
       const none = block || commented;
-      const value = none ? "" : unquote(TEXTS.has(key) ? written : uncommented(written));
+      const value = none ? "" : valueOf(key, written);
       endDescription();
       inMeta = key === METADATA_BLOCK && value === "" && !metaSeen;
       if (key === METADATA_BLOCK) metaSeen = true;
-      if (fm.has(key)) continue;
-      fm.set(key, value);
+      if (fm.has(key) && !LISTS.has(key)) continue;
+      put(fm, key, value, written, 0);
       if (key === METADATA_BLOCK && value.startsWith("{") && value.endsWith("}")) {
         for (const pair of value.slice(1, -1).split(",")) {
           const colon = pair.indexOf(":"), name = keyOf(unquote(pair.slice(0, Math.max(colon, 0)).trim()));
           if (colon > 0 && name !== "" && !meta.has(name)) meta.set(name, unquote(pair.slice(colon + 1).trim()));
         }
       }
-      if (BELOW.has(key)) list = { into: fm, key, indent: 0 };
       if (key === "description") {
         description = none || written === "" ? [] : [written];
         inBlock = block;
@@ -93,29 +125,31 @@ export function parseFrontmatter(text: string): ParsedDocument {
     }
     endDescription();
     if (!inMeta) continue;
-    const child = /^([ \t]+)([A-Za-z_][A-Za-z0-9_-]*)[ \t]*:[ \t]*(.*)$/.exec(line);
+    const child = /^([ \t]+)(?:["'](?=[\w-]+["']))?([A-Za-z_][A-Za-z0-9_-]*)["']?[ \t]*:[ \t]*(.*)$/.exec(line);
     if (!child) {
-      if (/^\S/.test(line)) inMeta = false;
+      if (/^[^\s#]/.test(line)) inMeta = false;
       continue;
     }
     childIndent ??= child[1]!;
     if (child[1] !== childIndent) continue;
     const written = (child[3] ?? "").trim(), key = keyOf(child[2]!);
-    if (meta.has(key)) continue;
-    meta.set(key, key === "description" && BLOCK_SCALAR.test(written) ? "" : unquote(TEXTS.has(key) ? written : uncommented(written)));
-    if (BELOW.has(key)) list = { into: meta, key, indent: childIndent.length };
+    if (meta.has(key) && !LISTS.has(key)) continue;
+    const value = key === "description" && BLOCK_SCALAR.test(written) ? "" : valueOf(key, written);
+    put(meta, key, value, written, childIndent.length);
   }
   endDescription();
+  for (const [into, all] of lists) for (const [key, times] of all) into.set(key, named(key, times));
   const keys = new Map<string, string>(meta);
   for (const [k, v] of fm) keys.set(k, v);
-  return { frontmatter: fm, metadata: meta, keys, body: src.slice(m[0].length) };
+  const sources = [...lists.values()].flatMap((all) => SOURCE_KEYS.flatMap((key) => (all.get(key) ?? []).flatMap(sourcesOf)));
+  return { frontmatter: fm, metadata: meta, keys, sources, body: src.slice(m[0].length) };
 }
 
 const AN_ID = /^(?:[0-9a-f]{32,64}|office-msg-\S+)$/;
 
 export function listedUnder({ keys }: Pick<ParsedDocument, "keys">, key: string): readonly string[] {
-  const value = (keys.get(key) ?? "").trim(), inside = /^\[(?!\[)[\s\S]*\]$/.test(value) ? value.slice(1, -1) : value;
-  const names = inside.split(",").flatMap((part) => {
+  const value = (keys.get(key) ?? "").trim(), inside = A_LIST.test(value) ? value.slice(1, -1) : value;
+  const names = (inside.match(/(?:\[\[[^[\]]*\]\]|[^,])+/g) ?? []).flatMap((part) => {
     const words = part.trim().split(/\s+/);
     return words.every((w) => AN_ID.test(w)) ? words : [unquote(part.trim()).replace(/^\[\[([^\]|#]*)(?:[|#][^\]]*)?\]\]$/, "$1").trim()];
   });
@@ -123,11 +157,35 @@ export function listedUnder({ keys }: Pick<ParsedDocument, "keys">, key: string)
 }
 
 const TEXTS: ReadonlySet<string> = new Set(["description", "title", "name"]);
-const uncommented = (v: string): string => (/^["']/.test(v) ? v.replace(/^(["'])(.*?)\1\s+#.*$/, "$1$2$1") : v.replace(/(?<!\s)\s+#.*$/, ""));
+function uncommented(v: string, behind = /^/): string {
+  let all = "", from = 0, last = "";
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i]!;
+    if ((c === '"' || c === "'") && (last === "" || "[{(,:-".includes(last))) {
+      const quoted = c === '"' ? /"[^"\\]*(?:\\[^][^"\\]*)*"/y : /'(?:[^']|'')*'/y;
+      quoted.lastIndex = i;
+      if (quoted.test(v)) i = quoted.lastIndex - 1;
+    } else if (c === "#" && i > 0 && /\s/.test(v[i - 1]!) && behind.test(v[i + 1] ?? " ")) {
+      const end = v.indexOf("\n", i);
+      all += v.slice(from, i).trimEnd();
+      if (end < 0) return all;
+      from = i = end;
+    }
+    last = v[i] === "\n" ? "" : /\s/.test(c) ? last : c;
+  }
+  return all + v.slice(from);
+}
 
-function unquote(v: string): string {
+const valueOf = (key: string, written: string): string => (TEXTS.has(key) ? unquote(written) : LISTS.has(key) ? unquoted(uncommented(written)) : unquote(uncommented(written)));
+const unquoted = (v: string): string => (/^(?:"(?:[^"\\]|\\[^])*"|'(?:[^']|'')*')$/.test(v) ? unquote(v) : v);
+
+export function unquote(v: string): string {
   const q = v.length >= 2 && ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'")));
-  return !q ? v : v.startsWith('"') ? v.slice(1, -1).replace(/\\(["\\])/g, "$1") : v.slice(1, -1).replace(/''/g, "'");
+  if (!q) return v;
+  return v.startsWith("'") ? v.slice(1, -1).replace(/''/g, "'") : v.slice(1, -1).replace(/\\(?:(["\\/ ])|x([0-9a-fA-F]{2})|u([0-9a-fA-F]{4})|U([0-9a-fA-F]{8}))/g, (all, sign?: string, x?: string, u?: string, long?: string) => {
+    const code = parseInt(x ?? u ?? long ?? "", 16);
+    return sign ?? (code < 32 || (code > 126 && code < 160) || code > 0x10ffff ? all : String.fromCodePoint(code));
+  });
 }
 
 export function stampFromDocument(text: string): LifecycleStamp {

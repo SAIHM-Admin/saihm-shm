@@ -5,7 +5,8 @@ export type {
 export { IgnoredParameterError, NoSaihmIdentityError, PartialAnswerError, SaihmTransportError } from "./types.js";
 export { guardShare, guardContent, guardExpiry, hourEpochNow, expiryEpochHoursFromNow, EPOCH_HOUR_MS, MAX_EXPIRY_HOURS_AHEAD } from "./share_guard.js";
 export { InMemorySaihmPort, type InMemorySaihmPortOptions } from "./in_memory_port.js";
-export { McpSaihmClient, unwrapToolResult, type McpClientConfig, type McpToolCaller, type OwnCellRead } from "./mcp_client.js";
+export { McpSaihmClient, listsFirstLines, unwrapToolResult, type McpClientConfig, type McpToolCaller, type OwnCellRead } from "./mcp_client.js";
+export type { FirstLineRow, FirstLinesPage } from "./types.js";
 export { FederatedReadPort } from "./federated_port.js";
 export { storedText } from "../retrieval/inside.js";
 export {

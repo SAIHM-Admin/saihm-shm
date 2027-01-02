@@ -100,7 +100,7 @@ export class MarkdownDirPort implements SaihmReadPort, StampSource {
     return this.heldBack?.madeFrom(body) ?? [];
   }
   private held(cellId: string, from: readonly string[]): boolean {
-    return from.length > 0 && this.heldBack?.holds(cellId, from) === true;
+    return this.heldBack?.holds(cellId, from) === true;
   }
 
   freshness(): string {

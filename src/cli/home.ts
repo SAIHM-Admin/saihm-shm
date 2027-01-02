@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { accessSync, closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
+import { cpus } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -7,7 +8,7 @@ import { UNSAFE_TEXT_RANGES } from "../saihm_client/stdio_connection.js";
 
 export const NODE_FLOOR = "24.13.1";
 export const FREE_PLAN_LINE =
-  "free plan: SHM's service calls only saihm_status, which does not draw on the free plan's allowance, and neither do its sign-ins; a SAIHM client older than 0.16.0 on the same key re-fetches all its memories after each SHM start, from the free plan's allowance (see the README's free-plan section)";
+  "free plan: nothing that SHM's service asks of SAIHM draws on the free plan's allowance: its status, and the free list of your memories where SHM searches them or a note names one as its source; neither do its sign-ins; a SAIHM client older than 0.16.0 on the same key re-fetches all its memories after each SHM start, from the free plan's allowance (see the README's free-plan section)";
 export const STORE_KEY_BYTES = 32;
 export const KEY_FILE = "store.key";
 export const CONFIG_FILE = "config.json";
@@ -79,6 +80,10 @@ export function nodeVersionProblem(version: string, floor: string = NODE_FLOOR):
     if (v.n[i]! < f.n[i]!) return `${want}; this is Node ${v.n.join(".")}`;
   }
   return v.pre && !f.pre ? `${want}; this is a pre-release of Node ${v.n.join(".")}` : undefined;
+}
+
+export function translatedNode(platform: string = process.platform, arch: string = process.arch, processor: string = cpus()[0]?.model ?? ""): string | undefined {
+  return platform === "darwin" && arch === "x64" && /apple/i.test(processor) ? "an Intel build on a Mac with Apple silicon: everything works, but much more slowly. To mend that, install a Node.js for Apple silicon and run SHM's setup with it" : undefined;
 }
 
 export type PathFact =

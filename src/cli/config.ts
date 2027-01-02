@@ -1,6 +1,7 @@
 import { closeSync, openSync, statSync, unlinkSync } from "node:fs";
 import { dirname, isAbsolute } from "node:path";
 import { ON_TOP } from "../inject/parts.js";
+import { memoriesProblem, type MemoriesSettings } from "./memories_settings.js";
 import { DEFAULT_HOST_MAX_BYTES, DEFAULT_HOST_TURN_ITEMS, MAX_HOST_ITEMS, MAX_HOST_MAX_BYTES, MIN_HOST_HEAD_BYTES, NOTE_EXTENSION, NOTE_MAX_BYTES, NOTE_NAME_MAX_BYTES, SAIHM_CELL_ID_LENGTH, promptReplyFraming } from "../host/adapter.js";
 import { MOST_TOLD_BYTES } from "../host/session_start_event.js";
 import { socketPathProblem } from "../host/socket_path.js";
@@ -16,8 +17,8 @@ export function unreadableConfigRemedy(path: string, fact: Extract<PathFact, { k
   return "a folder on the way to it cannot be searched by this account";
 }
 
-export const SAIHM_CLIENT_VERSION = "0.18.0";
-export const FORMER_CLIENT_VERSIONS: readonly string[] = ["0.16.0", "0.17.0"];
+export const SAIHM_CLIENT_VERSION = "0.19.1";
+export const FORMER_CLIENT_VERSIONS: readonly string[] = ["0.16.0", "0.17.0", "0.18.0"];
 export const SAIHM_CLIENT_PACKAGE = "@saihm/mcp-server-pro";
 
 export interface SaihmClientSpec {
@@ -36,6 +37,7 @@ export interface ShmConfig {
   readonly autostart?: boolean;
   readonly brief?: boolean;
   readonly helperMaxBytes?: number;
+  readonly memories?: MemoriesSettings;
   readonly saihm: SaihmClientSpec;
 }
 
@@ -120,7 +122,7 @@ export function clientVersionOf(spec: SaihmClientSpec): string | undefined {
   return isClientVersion(v) ? v : undefined;
 }
 
-const KEYS = ["version", "socket", "notes", "projects", "claudeConfigDir", "guidance", "prompt", "autostart", "brief", "helperMaxBytes", "saihm"] as const;
+const KEYS = ["version", "socket", "notes", "projects", "claudeConfigDir", "guidance", "prompt", "autostart", "brief", "helperMaxBytes", "memories", "saihm"] as const;
 const isPlainObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
 export function configProblem(value: unknown): string | undefined {
@@ -144,6 +146,10 @@ export function configProblem(value: unknown): string | undefined {
   for (const key of ["autostart", "brief"]) if (key in value && typeof value[key] !== "boolean") return `"${key}" must be true or false`;
   const h = value["helperMaxBytes"];
   if ("helperMaxBytes" in value && !(typeof h === "number" && Number.isInteger(h) && h >= 0 && h <= MOST_TOLD_BYTES)) return `"helperMaxBytes" must be a whole number from 0 to ${MOST_TOLD_BYTES}`;
+  if ("memories" in value) {
+    const mp = memoriesProblem(value["memories"]);
+    if (mp !== undefined) return mp;
+  }
   if ("prompt" in value) {
     const pp = promptSettingsProblem(value["prompt"]);
     if (pp !== undefined) return pp;
@@ -190,6 +196,7 @@ export function renderConfig(c: ShmConfig): string {
     ...(c.autostart === false ? { autostart: false } : {}),
     ...(c.brief === false ? { brief: false } : {}),
     ...(c.helperMaxBytes !== undefined ? { helperMaxBytes: c.helperMaxBytes } : {}),
+    ...(c.memories !== undefined ? { memories: { ...(c.memories.only !== undefined ? { only: [...c.memories.only] } : {}), ...(c.memories.except !== undefined ? { except: [...c.memories.except] } : {}) } } : {}),
     saihm: { command: c.saihm.command, args: [...c.saihm.args] },
   };
   const problem = configProblem(ordered);
@@ -209,6 +216,7 @@ export interface ConfigUpdate {
   readonly autostart?: boolean;
   readonly brief?: boolean;
   readonly helperMaxBytes?: number;
+  readonly memories?: MemoriesSettings;
 }
 
 export interface PromptSettingsChange {
@@ -231,7 +239,7 @@ export function resolvePromptSettings(recorded: PromptSettings | undefined, chan
 export function mergeConfig(existing: ShmConfig | undefined, u: ConfigUpdate): ShmConfig {
   const projects = existing === undefined ? [u.project] : existing.projects.includes(u.project) ? [...existing.projects] : [...existing.projects, u.project];
   const prompt = orderedPrompt(u.prompt) as PromptSettings | undefined;
-  return { version: u.version, socket: u.socket, notes: u.notes ?? existing?.notes ?? null, projects, claudeConfigDir: u.claudeConfigDir, guidance: u.guidance, ...(prompt !== undefined ? { prompt } : {}), ...(u.autostart === false ? { autostart: false } : {}), ...(u.brief === false ? { brief: false } : {}), ...(u.helperMaxBytes !== undefined ? { helperMaxBytes: u.helperMaxBytes } : {}), saihm: saihmClientSpec(u.saihmVersion) };
+  return { version: u.version, socket: u.socket, notes: u.notes ?? existing?.notes ?? null, projects, claudeConfigDir: u.claudeConfigDir, guidance: u.guidance, ...(prompt !== undefined ? { prompt } : {}), ...(u.autostart === false ? { autostart: false } : {}), ...(u.brief === false ? { brief: false } : {}), ...(u.helperMaxBytes !== undefined ? { helperMaxBytes: u.helperMaxBytes } : {}), ...(u.memories !== undefined ? { memories: u.memories } : {}), saihm: saihmClientSpec(u.saihmVersion) };
 }
 
 export function sameConfig(a: ShmConfig, b: ShmConfig): boolean {
@@ -263,21 +271,26 @@ export function readConfigFile(path: string, uid?: number): ReadConfig {
 }
 
 export function projectsNow(path: string, running: ShmConfig, uid?: number): () => readonly string[] {
-  let projects = running.projects;
+  const now = configNow(path, running, uid);
+  return () => now().projects;
+}
+export function configNow(path: string, running: ShmConfig, uid?: number): () => Pick<ShmConfig, "projects" | "memories"> {
+  let { projects, memories } = running;
   let seen = "";
   return () => {
     try {
       const st = statSync(path, { bigint: true });
       const mark = `${st.ino} ${st.size} ${st.mtimeNs}`;
-      if (mark === seen) return projects;
-      const now = readConfigFile(path, uid);
-      if (now.state !== "ok") return projects;
-      seen = mark;
-      const same = now.config.notes === running.notes && now.config.claudeConfigDir === running.claudeConfigDir;
-      projects = same ? now.config.projects : now.config.projects.filter((p) => projects.includes(p));
+      const now = mark === seen ? undefined : readConfigFile(path, uid);
+      if (now?.state === "ok") {
+        seen = mark;
+        const same = now.config.notes === running.notes && now.config.claudeConfigDir === running.claudeConfigDir;
+        projects = same ? now.config.projects : now.config.projects.filter((p) => projects.includes(p));
+        memories = now.config.memories;
+      }
     } catch {
     }
-    return projects;
+    return { projects, ...(memories !== undefined ? { memories } : {}) };
   };
 }
 

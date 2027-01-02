@@ -45,6 +45,7 @@ import {
   homePaths,
   kernelRealOrUndefined,
   nodeVersionProblem,
+  translatedNode,
   octal,
   packageRoot,
   packageVersion,
@@ -74,6 +75,8 @@ import { homeBefore, publishedAs } from "../host/down_notice.js";
 import { wanted } from "../host/start_service.js";
 import { startAndWait, type Began, type WaitDeps } from "./start.js";
 import { pathToFileURL } from "node:url";
+import { FIRST_LINES_SINCE, listsFirstLines } from "../saihm_client/mcp_client.js";
+import { memoriesProblem, MOST_MEMORY_WORDS, MOST_WORD_CHARS, type MemoriesSettings } from "./memories_settings.js";
 import { VERSION_UNSAID, probeService, thisVersion, unitNotes } from "./status.js";
 
 const shown = (s: string): string => printable(s);
@@ -81,6 +84,11 @@ const shownJson = (v: string): string => printableQuoted(v);
 const shownArg = (s: string): string => printable(shellWord(s));
 
 const PROMPT_DEFAULTS = promptSettingsInEffect(undefined);
+
+function whichMemories({ only, except }: MemoriesSettings): string {
+  const any = (list: readonly string[]): string => list.map(shownJson).join(" or ");
+  return `${only === undefined ? "all of your own" : `those of your own whose first line has ${any(only)}`}${except === undefined ? "" : `, but none whose first line has ${any(except)},`}`;
+}
 
 export const SETUP_USAGE = [
   "usage: shm setup [--project-dir <dir>] [--yes] [--dry-run] [--notes <dir>] [--mcp] [--saihm-version <v>]",
@@ -108,6 +116,11 @@ export const SETUP_USAGE = [
   "  --prompt-memories      add memories to prompts again (on by default; the hook entry is added again)",
   "                         (each prompt setting is recorded in config.json for every project of this SHM home and kept",
   "                         by later runs; the value default clears one: --prompt-max-items default)",
+  "  --memories             search your SAIHM memories, too, beside the notes (off unless given once; recorded in the same way)",
+  "  --memories-only <text> only those with this text in their first line; can be given more than once",
+  "  --memories-except <text>  none of those with this text in their first line; can be given more than once",
+  "                         (a run with one of these three replaces what an earlier one said)",
+  "  --no-memories          search the notes alone again",
   "  --mcp                  print the command that adds SHM's on-demand recall tool to Claude Code",
   `  --saihm-version <v>    the SAIHM client version the service runs (default ${SAIHM_CLIENT_VERSION})`,
 ].join("\n");
@@ -125,6 +138,7 @@ export interface SetupOptions {
   readonly brief?: boolean;
   readonly helperMaxBytes?: number | null;
   readonly prompt?: PromptSettingsChange;
+  readonly memories?: MemoriesSettings | null;
 }
 
 export type ParsedSetupArgs =
@@ -143,6 +157,7 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
   let values: {
     "project-dir"?: string; yes?: boolean; "dry-run"?: boolean; notes?: string; mcp?: boolean; "saihm-version"?: string; guidance?: boolean; "no-guidance"?: boolean; autostart?: boolean; "no-autostart"?: boolean; brief?: boolean; "no-brief"?: boolean; "helper-max-bytes"?: string;
     "prompt-memories"?: boolean; "no-prompt-memories"?: boolean; "prompt-max-items"?: string; "prompt-max-bytes"?: string; "prompt-floor"?: string; help?: boolean;
+    memories?: boolean; "no-memories"?: boolean; "memories-only"?: string[]; "memories-except"?: string[];
   };
   try {
     ({ values } = parseArgs({
@@ -166,6 +181,10 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
         "prompt-max-items": { type: "string" },
         "prompt-max-bytes": { type: "string" },
         "prompt-floor": { type: "string" },
+        memories: { type: "boolean" },
+        "no-memories": { type: "boolean" },
+        "memories-only": { type: "string", multiple: true },
+        "memories-except": { type: "string", multiple: true },
         help: { type: "boolean", short: "h" },
       },
       strict: true,
@@ -184,6 +203,9 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
   if (values["prompt-memories"] === true && values["no-prompt-memories"] === true) return { ok: false, message: "--prompt-memories and --no-prompt-memories cannot both be given" };
   const helper = values["helper-max-bytes"], helperMaxBytes = helper === undefined ? undefined : helper === "default" ? null : /^[0-9]{1,5}$/.test(helper) ? Number(helper) : NaN;
   if (helperMaxBytes !== undefined && helperMaxBytes !== null && !(helperMaxBytes <= MOST_TOLD_BYTES)) return { ok: false, message: `--helper-max-bytes needs a whole number from 0 to ${MOST_TOLD_BYTES}, or default` };
+  const only = values["memories-only"], except = values["memories-except"], memories: MemoriesSettings | undefined = values.memories === true || only !== undefined || except !== undefined ? { ...(only !== undefined ? { only } : {}), ...(except !== undefined ? { except } : {}) } : undefined;
+  if (memories !== undefined && values["no-memories"] === true) return { ok: false, message: "--no-memories cannot be given with --memories, --memories-only or --memories-except" };
+  if (memories !== undefined && memoriesProblem(memories) !== undefined) return { ok: false, message: `--memories-only and --memories-except need a text of 1 to ${MOST_WORD_CHARS} characters each time, and take ${MOST_MEMORY_WORDS} at most` };
   const prompt: { -readonly [K in keyof PromptSettingsChange]: PromptSettingsChange[K] } = {};
   if (values["prompt-memories"] === true) prompt.enabled = true;
   if (values["no-prompt-memories"] === true) prompt.enabled = false;
@@ -215,12 +237,14 @@ export function parseSetupArgs(argv: readonly string[]): ParsedSetupArgs {
       ...(values.brief === true ? { brief: true } : values["no-brief"] === true ? { brief: false } : {}),
       ...(helperMaxBytes !== undefined ? { helperMaxBytes } : {}),
       ...(Object.keys(prompt).length > 0 ? { prompt } : {}),
+      ...(memories !== undefined ? { memories } : values["no-memories"] === true ? { memories: null } : {}),
     },
   };
 }
 
 export interface SetupBase {
   readonly nodeVersion: string;
+  readonly nodeBuild?: string | undefined;
   readonly nodePath: string;
   readonly cwd: string;
   readonly homeDir: string;
@@ -712,7 +736,7 @@ export function mergeHookEntries(
 }
 
 export type SetupStep =
-  | { readonly kind: "node"; readonly version: string; readonly path: string }
+  | { readonly kind: "node"; readonly version: string; readonly path: string; readonly build?: string }
   | { readonly kind: "home"; readonly path: string; readonly status: "create" | "unchanged"; readonly createParents: boolean }
   | { readonly kind: "key"; readonly path: string; readonly status: "create" | "unchanged" }
   | { readonly kind: "app"; readonly path: string; readonly status: "create" | "update" | "unchanged"; readonly source: string; readonly manifest: FileManifest }
@@ -894,7 +918,7 @@ export function planSetup(env: SetupEnv): SetupPlan {
   if (envProblem !== undefined) return { ok: false, refusals: [envProblem], steps: [], notes: [] };
   const refusals: string[] = [];
   const notes: string[] = [];
-  const steps: SetupStep[] = [{ kind: "node", version: env.nodeVersion, path: env.nodePath }];
+  const steps: SetupStep[] = [{ kind: "node", version: env.nodeVersion, path: env.nodePath, ...(env.nodeBuild !== undefined ? { build: env.nodeBuild } : {}) }];
   const t = setupTargets(env, env.options);
   const f = env.facts;
   if (JSON.stringify(f.targets) !== JSON.stringify(t)) throw new Error("planSetup: the facts were observed for other targets");
@@ -1091,6 +1115,14 @@ export function planSetup(env: SetupEnv): SetupPlan {
       ? `prompt memories: ${describePromptInEffect(promptNow)} (shm setup --prompt-max-items, --prompt-max-bytes or --prompt-floor changes them; --no-prompt-memories turns them off)`
       : "prompt memories: off: nothing is added to a prompt, and SHM's UserPromptSubmit hook entry is removed (shm setup --prompt-memories turns them on and adds it again)",
   );
+  const memories = env.options.memories === undefined ? existing?.memories : (env.options.memories ?? undefined);
+  notes.push(
+    memories === undefined
+      ? "SAIHM memories: not searched, the notes alone are (shm setup --memories turns it on for your own SAIHM memories, --memories-only <text> for those with that text in their first line)"
+      : `SAIHM memories: ${whichMemories(memories)} are searched beside the notes, in every project of this SHM home${others.length > 0 ? `, so in ${others.map(shown).join(", ")}, too` : ""}; up to two that fit come with a prompt, behind the notes, and are in that conversation from then on. SHM reads those that this computer holds, which uses none of your plan's reads, and writes no text of a memory to the disk (shm setup --no-memories turns it off)`,
+  );
+  if (memories !== undefined && !listsFirstLines({ clientVersion: saihmVersion })) notes.push(`SAIHM memories: none will be searched with the SAIHM client ${saihmVersion}: it takes ${FIRST_LINES_SINCE} or later (shm setup --saihm-version ${SAIHM_CLIENT_VERSION})`);
+  if (existing !== undefined && JSON.stringify(memories) !== JSON.stringify(existing.memories)) notes.push(`SAIHM memories: changed for every project of this SHM home${existing.memories === undefined ? `; ${WHEN_IT_STARTS}` : `, from the next prompt on; before, ${whichMemories(existing.memories).replace(/,$/, "")} were searched`}`);
   const brings = promptNow.enabled || guidance, brief = env.options.brief ?? existing?.brief !== false;
   const helperMaxBytes = env.options.helperMaxBytes === undefined ? existing?.helperMaxBytes : (env.options.helperMaxBytes ?? undefined), helpersToo = brings && brief && helperMaxBytes !== 0;
   notes.push(
@@ -1125,14 +1157,14 @@ export function planSetup(env: SetupEnv): SetupPlan {
   }
   if (projectReal !== undefined && sock === undefined && isAbsolute(t.home.socket)) {
     const kept = existing !== undefined && gone.size > 0 ? { ...existing, projects: existing.projects.filter((p) => !gone.has(p)), ...(left ? { notes: null } : {}) } : existing;
-    const next = mergeConfig(kept, { version: env.packageVersion, socket: t.home.socket, project: projectReal, claudeConfigDir: claudeDir, saihmVersion, guidance, autostart, brief, ...(helperMaxBytes !== undefined ? { helperMaxBytes } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(notesThisRun !== undefined ? { notes: notesThisRun } : {}) });
+    const next = mergeConfig(kept, { version: env.packageVersion, socket: t.home.socket, project: projectReal, claudeConfigDir: claudeDir, saihmVersion, guidance, autostart, brief, ...(helperMaxBytes !== undefined ? { helperMaxBytes } : {}), ...(prompt !== undefined ? { prompt } : {}), ...(memories !== undefined ? { memories } : {}), ...(notesThisRun !== undefined ? { notes: notesThisRun } : {}) });
     if (config.kind === "absent") steps.push({ kind: "config", path: t.home.config, status: "create", config: next, expected: null });
     else if (existing !== undefined && configText !== null) steps.push({ kind: "config", path: t.home.config, status: sameConfig(existing, next) ? "unchanged" : "update", config: next, expected: configText });
     if (existing !== undefined && existing.notes !== null && next.notes !== existing.notes) notes.push(`notes: the folder of this SHM home changes; ${WHEN_IT_STARTS}`);
   }
   notes.push(
     `SAIHM client: the service runs ${`@saihm/mcp-server-pro@${saihmVersion}`}${recordedVersion !== undefined && recordedVersion !== saihmVersion ? ` from its next start on, ${recordedVersion} until then` : ""}; Claude Code's SAIHM entry should run the same version (SAIHM supports two clients on one identity at the same version; one before 0.16.0 re-fetches every memory after each start of the service's and writes an unencrypted copy of the recall cache); ` +
-      "the service's client takes SAIHM_TIER, SAIHM_PAYMENT_METHOD and SAIHM_SESSION_CACHE from the environment shm serve starts in, and where they are set they must match your own SAIHM client's",
+      "the service's client takes SAIHM_TIER, SAIHM_PAYMENT_METHOD, SAIHM_SESSION_CACHE, SAIHM_RECALL_CACHE and SAIHM_RECALL_CACHE_PATH from the environment shm serve starts in, and where they are set they must match your own SAIHM client's",
   );
   notes.push(FREE_PLAN_LINE);
 
@@ -1278,7 +1310,7 @@ export function renderStep(s: SetupStep, done: boolean): string {
   const w = (planned: string, did: string): string => (done ? did : planned);
   switch (s.kind) {
     case "node":
-      return `node ${shown(s.path)}: ${shown(s.version)}, meets the floor ${NODE_FLOOR}; the hook entries run it`;
+      return `node ${shown(s.path)}: ${shown(s.version)}, meets the floor ${NODE_FLOOR}; the hook entries run it${s.build !== undefined ? `. It is ${s.build}` : ""}`;
     case "home":
       if (s.status === "unchanged") return `home ${shown(s.path)}: unchanged`;
       return `home ${shown(s.path)}: ${w("would create", "created")} (mode 0700${s.createParents ? ", with its parent directories" : ""})`;
@@ -1561,6 +1593,7 @@ export function processSetupBase(): SetupBase {
   const root = packageRoot();
   return {
     nodeVersion: process.versions.node,
+    nodeBuild: translatedNode(),
     nodePath: stableNodePath(process.execPath, process.env["PATH"]),
     cwd: process.cwd(),
     homeDir: homedir(),

@@ -133,6 +133,18 @@ export async function canonicalLockDir(dir: string): Promise<string> {
 const describe = (h: WriterLockHolder, canonicalDir: string): string =>
   h.owner !== undefined && h.owner !== canonicalDir ? `one writer per state directory (it belongs to the index directory ${h.owner})` : "one session per index directory";
 
+const AGAIN_MS = 50;
+export async function acquireWriterLockWithin(dir: string, waitMs: number, opts: WriterLockOptions = {}): Promise<WriterLock> {
+  for (const until = performance.now() + waitMs; ; ) {
+    try {
+      return await acquireWriterLock(dir, opts);
+    } catch (e) {
+      if (!(e instanceof StoreLockedError) || (e.why !== "held" && e.why !== "lost-race") || performance.now() >= until) throw e;
+      await new Promise((go) => setTimeout(go, AGAIN_MS));
+    }
+  }
+}
+
 export async function acquireWriterLock(dir: string, opts: WriterLockOptions = {}): Promise<WriterLock> {
   const path = resolve(join(dir, WRITER_LOCK_FILENAME));
   const host = opts.host ?? hostname();

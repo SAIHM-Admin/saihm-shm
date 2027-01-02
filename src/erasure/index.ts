@@ -36,3 +36,4 @@ export { ChangesFileReader, applyChangesRead } from "./changes_reader.js";
 export type { ChangesPosition, ChangesItem, ChangesRead, ChangesReaderConfig } from "./changes_reader.js";
 export { FileWithheldStore, MemoryWithheldStore, WithheldStoreCorruptError, WITHHELD_FILE_VERSION } from "./withheld_store.js";
 export type { WithheldStore } from "./withheld_store.js";
+export { ErasedByAnyone, ErasedHere } from "./erased_here.js";

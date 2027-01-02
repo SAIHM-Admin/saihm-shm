@@ -1,3 +1,5 @@
+import type { CellsState } from "../saihm_client/cells_port.js";
+import { memoriesLine, memoriesStateOf } from "./memories_settings.js";
 import { request } from "node:http";
 import { connect } from "node:net";
 import { accessSync, constants, readdirSync, realpathSync } from "node:fs";
@@ -9,12 +11,13 @@ import { isPaidSubscriptionTier, isSaihmAccountTier } from "../entitlement/entit
 import { homeBefore } from "../host/down_notice.js";
 import { howItStarts, startsItself } from "../host/start_service.js";
 import { markdownSelection, selectedFileMeta } from "../adapter/markdown_files.js";
-import { correctionsIn, inFull, NOT_NOTES, notedIn } from "../host/corrections.js";
+import { correctionsIn, inFull, madeFromIn, NOT_NOTES, notedIn } from "../host/corrections.js";
+import { madeFrom } from "../service/made_from.js";
 import { HELPER_TOLD_BYTES, MOST_TOLD_BYTES } from "../host/session_start_event.js";
 import { sessionOf } from "./recall.js";
 import { SessionRecipes } from "../service/session_recipes.js";
 import { readConfigFile } from "./config.js";
-import { FREE_PLAN_LINE, NODE_FLOOR, homePaths, nodeVersionProblem, octal, packageRoot, packageVersion, parseShmHookCommand, pathFact, printable, printableLine, shmHome, stableNodePath, storeKeyProblem } from "./home.js";
+import { FREE_PLAN_LINE, NODE_FLOOR, homePaths, nodeVersionProblem, octal, packageRoot, packageVersion, parseShmHookCommand, pathFact, printable, printableLine, shmHome, translatedNode, stableNodePath, storeKeyProblem } from "./home.js";
 import { hasOwnSetup, repositoryOf, servesFolder } from "./places.js";
 
 export interface StatusIo {
@@ -23,6 +26,7 @@ export interface StatusIo {
 
 export interface StatusEnv {
   readonly nodeVersion: string;
+  readonly nodeBuild?: string | undefined;
   readonly homeDir: string;
   readonly xdgDataHome?: string | undefined;
   readonly uid?: number | undefined;
@@ -34,7 +38,7 @@ export interface StatusEnv {
 
 export type ServiceProbe =
   | { readonly answering: false; readonly reason: string }
-  | { readonly answering: true; readonly status: number; readonly tier?: string; readonly version?: string; readonly itself?: true; readonly degraded?: true; readonly lastError?: string; readonly hookInputs?: HookInputsSeen };
+  | { readonly answering: true; readonly status: number; readonly tier?: string; readonly version?: string; readonly itself?: true; readonly degraded?: true; readonly lastError?: string; readonly hookInputs?: HookInputsSeen; readonly memories?: CellsState };
 
 export interface HookInputsSeen {
   readonly inputs: number;
@@ -128,7 +132,7 @@ export function probeService(socketPath: string, timeoutMs = 2000): Promise<Serv
           let itself = false;
           let degraded = false;
           let lastError: string | undefined;
-          let hookInputs: HookInputsSeen | undefined;
+          let hookInputs: HookInputsSeen | undefined, memories: CellsState | undefined;
           try {
             const body: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
             const o = typeof body === "object" && body !== null ? (body as Record<string, unknown>) : {};
@@ -138,9 +142,10 @@ export function probeService(socketPath: string, timeoutMs = 2000): Promise<Serv
             degraded = o["degraded"] === true;
             if (degraded && typeof o["lastError"] === "string") lastError = o["lastError"];
             hookInputs = hookInputsOf(o["hookInputs"]);
+            memories = memoriesStateOf(o["memories"]);
           } catch {
           }
-          done({ answering: true, status, ...(tier !== undefined ? { tier } : {}), ...(version !== undefined ? { version } : {}), ...(itself ? { itself: true as const } : {}), ...(degraded ? { degraded: true as const } : {}), ...(lastError !== undefined ? { lastError } : {}), ...(hookInputs !== undefined ? { hookInputs } : {}) });
+          done({ answering: true, status, ...(tier !== undefined ? { tier } : {}), ...(version !== undefined ? { version } : {}), ...(itself ? { itself: true as const } : {}), ...(degraded ? { degraded: true as const } : {}), ...(lastError !== undefined ? { lastError } : {}), ...(hookInputs !== undefined ? { hookInputs } : {}), ...(memories !== undefined ? { memories } : {}) });
         });
         res.on("error", () => done({ answering: false, reason: "the answer broke off" }));
       },
@@ -163,7 +168,7 @@ export const thisVersion = (version: string, socket: string, homeDir: string, ar
 export async function statusLines(env: StatusEnv, seen?: { answering?: boolean }): Promise<string[]> {
   const lines: string[] = [];
   const nodeProblem = nodeVersionProblem(env.nodeVersion);
-  lines.push(`node: ${printable(env.nodeVersion)} (${nodeProblem === undefined ? `meets the floor ${NODE_FLOOR}` : `below the floor ${NODE_FLOOR}: setup and serve refuse it`})`);
+  lines.push(`node: ${printable(env.nodeVersion)} (${nodeProblem === undefined ? `meets the floor ${NODE_FLOOR}` : `below the floor ${NODE_FLOOR}: setup and serve refuse it`})${env.nodeBuild !== undefined ? `, ${env.nodeBuild}` : ""}`);
   lines.push(`shm: ${printable(packageVersion(packageRoot()))} (this command)`);
   const p = homePaths(shmHome(env));
   const home = pathFact(p.home);
@@ -210,6 +215,7 @@ export async function statusLines(env: StatusEnv, seen?: { answering?: boolean }
     lines.push(probe.tier !== undefined ? `tier: ${probe.tier} (as the service reports it)` : "tier: the service did not report one");
     if (probe.tier !== undefined && !isPaidSubscriptionTier(probe.tier)) lines.push(FREE_PLAN_LINE);
     if (probe.hookInputs !== undefined) lines.push(hookInputsLine(probe.hookInputs));
+    if (probe.memories !== undefined) lines.push(printable(memoriesLine(probe.memories), 600));
   }
   if (home.kind === "dir") lines.push(...workLines(p.home, sessionOf(process.env)));
   lines.push(...unitNotes(env.homeDir, packageVersion(packageRoot()), startsItself(p.home)));
@@ -249,14 +255,18 @@ export function workLines(home: string, session?: string): string[] {
   const { brief, guidance, notes, prompt, helperMaxBytes } = config.config, recipes = new SessionRecipes({ file: join(home, "recipes.json"), readOnly: true }), { recipe, from, workstream } = recipes.inEffect(undefined), its = recipes.inEffect(session), own = recipes.chosen - (its.from === "session" ? 1 : 0);
   const only = (of: string | undefined): string => (of === undefined ? "" : `, and only notes of the workstream ${printable(of)} come`), mine = its.from === "session";
   const lines = [`recipe: ${recipe.title}${from === "all" ? `, chosen for all sessions${only(workstream)}` : ""}${mine ? `; this session chose ${its.recipe.title}${only(its.workstream)}` : ""}${own > 0 ? `; ${own} ${mine ? "other " : ""}${own === 1 ? "session" : "sessions"} chose one of ${own === 1 ? "its" : "their"} own lately` : ""} (shm recipe says more)`];
-  if (brief === false || (prompt?.enabled === false && guidance !== true)) lines.push(`start of a session: nothing is told (${brief === false ? "shm setup --brief turns it on" : "SHM brings nothing to a session now: shm setup --prompt-memories turns that on"})`);
-  else {
-    try {
-      const { corrections } = correctionsIn(notes, { noted: notedIn(home, notes), longestMs: LONGEST_COUNT_MS });
+  const silent = brief === false || (prompt?.enabled === false && guidance !== true);
+  if (silent) lines.push(`start of a session: nothing is told (${brief === false ? "shm setup --brief turns it on" : "SHM brings nothing to a session now: shm setup --prompt-memories turns that on"})`);
+  try {
+    const made = madeFromIn(home), { corrections, held: { length: held } } = correctionsIn(notes, { noted: notedIn(home, notes), longestMs: LONGEST_COUNT_MS, held: made });
+    if (held > 0 && made.unread !== undefined) lines.push(`erased memories: SAIHM's record of them on this computer can't be read (${printable(made.unread)}); until it can, no note that names a memory is shown (${held} now)`);
+    else if (held > 0) lines.push(`erased memories: ${held === 1 ? "1 note was made from one and is" : `${held} notes were made from one and are`} no longer shown; shm report names ${held === 1 ? "it" : "them"}`);
+    if (made.unknown > 0) lines.push(`erased memories: ${made.unknown === 1 ? "1 note names" : `${made.unknown} notes name`} a memory that never was in your list while SHM looked, so SHM can't tell whether it is erased; shm report names ${made.unknown === 1 ? "it" : "them"}`);
+    if (!silent) {
       const full = inFull(corrections, MOST_TOLD_BYTES), its = inFull(corrections, helperMaxBytes ?? HELPER_TOLD_BYTES), most = its < corrections.length && helperMaxBytes !== 0 ? `, ${full} of them in full (a helper ${its})` : full < corrections.length ? `, ${full} of them in full` : "";
       lines.push(`start of a session: ${helperMaxBytes === 0 ? "it is" : "it and its helpers are"} told the corrections in the notes, ${corrections.length} now${most}, and how to ask SHM${helperMaxBytes === 0 ? "; its helpers are told nothing" : ""}`);
-    } catch {
     }
+  } catch {
   }
   const left = unreadable(notes);
   if (left.length > 0) lines.push(`notes left out: ${left.length} can't be read by this account: ${left.slice(0, 5).map((name) => printable(name)).join(", ")}${left.length > 5 ? ` and ${left.length - 5} more` : ""}`);
@@ -371,6 +381,7 @@ export async function runStatus(argv: readonly string[], io: StatusIo, env?: Sta
   try {
     const base: StatusEnv = env ?? {
       nodeVersion: process.versions.node,
+      nodeBuild: translatedNode(),
       nodePath: stableNodePath(process.execPath, process.env["PATH"]),
       homeDir: homedir(),
       xdgDataHome: process.env["XDG_DATA_HOME"],

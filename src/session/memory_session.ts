@@ -46,7 +46,7 @@ import { HostOwedLog } from "./host_owed_log.js";
 import { IndexWatcher } from "../erasure/index_watcher.js";
 import { FeedWatcher, FileFeedCursorStore, resolveFeedPath, type FeedCursorStore, type FeedFault, type FeedSink, type FeedWatcherStatus } from "../erasure/feed_watcher.js";
 import { FileWithheldStore, MemoryWithheldStore, type WithheldStore } from "../erasure/withheld_store.js";
-import { acquireWriterLock, canonicalLockDir, type WriterLock } from "../store/writer_lock.js";
+import { acquireWriterLockWithin, canonicalLockDir, type WriterLock } from "../store/writer_lock.js";
 import { collectListing, decideFromIndex, decideFromListing, decideFromProbe, summarize, type ListingCandidate, type ProbeResult, type ReconcileCandidate, type ReconcileDecision, type ReconcileSummary } from "../erasure/reconcile.js";
 import { resolveChangesPath } from "../erasure/changes_feed.js";
 import { ChangeFeedFollower, FileChangesPositionStore, type ChangeFeedFollowerStatus, type ChangeFeedHooks } from "./change_feed.js";
@@ -139,7 +139,7 @@ export interface OpenMemorySessionOptions {
   readonly warmStart?: WarmStart;
   readonly onErased?: (cellId: string) => void | Promise<void>;
   readonly reconcile?: false | ReconcileOptions;
-  readonly writerLock?: false;
+  readonly writerLock?: false | { readonly waitMs: number };
   readonly refreshMs?: number;
   readonly openSettleMs?: number;
 }
@@ -3375,13 +3375,14 @@ export async function openMemorySession(opts: OpenMemorySessionOptions): Promise
     ...(opts.entitlementTimeoutMs !== undefined ? { timeoutMs: opts.entitlementTimeoutMs } : {}),
     ...(opts.entitlementAttempts !== undefined ? { attempts: opts.entitlementAttempts } : {}),
   });
-  const plan = planStateFiles(opts);
+  const plan = planStateFiles(opts), waitMs = opts.writerLock === undefined || opts.writerLock === false ? 0 : opts.writerLock.waitMs;
+  if (!(waitMs >= 0)) throw new RangeError("openMemorySession: writerLock.waitMs must be a number of milliseconds from 0 on");
   if (opts.writerLock === false) return (await openMemorySessionLocked(opts, plan, undefined, entitlement))._startIndexRefresh(refresh);
-  const indexDir = await canonicalLockDir(opts.store.dir);
-  const locks: HeldLocks = { index: await acquireWriterLock(opts.store.dir, { owner: indexDir }), stateDirs: [] };
+  const indexDir = await canonicalLockDir(opts.store.dir), lock = (dir: string): Promise<WriterLock> => acquireWriterLockWithin(dir, waitMs, { owner: indexDir });
+  const locks: HeldLocks = { index: await lock(opts.store.dir), stateDirs: [] };
   let session: MemorySession;
   try {
-    for (const g of await stateDirsOutside(plan, indexDir)) locks.stateDirs.push({ lock: await acquireWriterLock(g.dir, { owner: indexDir }), holds: g.holds });
+    for (const g of await stateDirsOutside(plan, indexDir)) locks.stateDirs.push({ lock: await lock(g.dir), holds: g.holds });
     session = await openMemorySessionLocked(opts, plan, locks, entitlement);
   } catch (e) {
     await releaseLocks(locks);

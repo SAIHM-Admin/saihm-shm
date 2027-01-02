@@ -73,6 +73,8 @@ export interface RecallHit {
   readonly cellId: string;
   readonly rank: number;
   readonly score?: number;
+  readonly saihm?: true;
+  readonly undated?: true;
   readonly derived?: true;
   readonly supersededBy?: string;
   readonly retiredBy?: string;
@@ -104,6 +106,7 @@ export interface RecallResponse {
   readonly map?: readonly string[];
   readonly asOfEpoch?: number;
   readonly since?: readonly { readonly cellId: string; readonly changed: string }[];
+  readonly memoriesMissing?: true;
 }
 
 export function parseRecallTextFlag(values: readonly string[]): boolean | undefined {

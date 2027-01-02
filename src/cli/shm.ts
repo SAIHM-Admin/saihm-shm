@@ -16,6 +16,7 @@ export const USAGE = [
   "  hook     the hook client a coding host runs (reads the hook input on stdin)",
   "  recall   recall by meaning, from the local service",
   "  recipe   say by which recipe the notes are found, or switch to another: fast-and-lean, deep-recall and more",
+  "  report   name the notes that are no longer shown, because a memory that they were made from has been erased",
   "  mcp      an MCP stdio server with one tool: recall by meaning",
   "  version  print SHM's version (also: shm --version)",
   "",
@@ -129,6 +130,8 @@ export async function main(argv: readonly string[], io: CliIo = processIo()): Pr
     }
     case "recipe":
       return (await import("./recipe.js")).runRecipe([...rest], { start: async (socket, deps) => (await import("./start.js")).startAndWait(socket, { ...deps, withinMs: 30_000 }) });
+    case "report":
+      return (await import("./report.js")).runReport(rest);
     case "mcp": {
       if (rest.length === 1 && (rest[0] === "--help" || rest[0] === "-h")) {
         io.out(MCP_USAGE);

@@ -74,6 +74,22 @@ export interface ListingPage {
   readonly needNewer?: number;
 }
 
+export interface FirstLineRow {
+  readonly cellId: string;
+  readonly seq: string | null;
+  readonly firstLine?: string;
+  readonly copy?: "none" | "older";
+}
+
+export interface FirstLinesPage {
+  readonly rows: readonly FirstLineRow[];
+  readonly next: string | null;
+  readonly total?: number;
+  readonly notLoaded?: number;
+  readonly needNewer?: number;
+  readonly asOf?: string;
+}
+
 export interface RecallAnswer {
   readonly bodies: RecalledBody[];
   readonly servedBy?: string;

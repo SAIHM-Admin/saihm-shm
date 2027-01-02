@@ -1,5 +1,5 @@
 import type {
-  ForgetReceipt, IndexEntry, ListingPage, OwnCellRead, RecallAnswer, RecalledBody, RecallOptions, RememberReceipt, SaihmPort, ShareOptions, ShareReceipt,
+  FirstLineRow, FirstLinesPage, ForgetReceipt, IndexEntry, ListingPage, OwnCellRead, RecallAnswer, RecalledBody, RecallOptions, RememberReceipt, SaihmPort, ShareOptions, ShareReceipt,
   ShareRecipient, ShareScope,
 } from "./types.js";
 import { IgnoredParameterError, NoSaihmIdentityError, PartialAnswerError, SaihmTransportError } from "./types.js";
@@ -94,6 +94,15 @@ export function unwrapToolResult(raw: unknown, opts: { readonly requireObject?: 
   }
   if (opts.requireObject === false) return {};
   throw new SaihmTransportError("the tool answered with display text and no structured result — fail-closed");
+}
+
+const FIRST_LINES_MINOR = 18;
+export const FIRST_LINES_SINCE = `0.${FIRST_LINES_MINOR}.0`;
+export const listsFirstLines = (status: Readonly<Record<string, unknown>>): boolean => isSince(status, FIRST_LINES_MINOR);
+export const listsVersions = (status: Readonly<Record<string, unknown>>): boolean => isSince(status, 13);
+function isSince(status: Readonly<Record<string, unknown>>, minor: number): boolean {
+  const m = /^(\d{1,6})\.(\d{1,6})\.\d{1,6}(?:[-+][0-9A-Za-z.+-]{1,60})?$/.exec(typeof status["clientVersion"] === "string" ? status["clientVersion"] : "");
+  return m !== null && (Number(m[1]) > 0 || Number(m[2]) >= minor);
 }
 
 export class McpSaihmClient implements SaihmPort {
@@ -250,6 +259,30 @@ export class McpSaihmClient implements SaihmPort {
       out.push({ cellId: id, seq, commitment });
     }
     return { cells: out, next: next as string | null, ...asOfOf(rec), ...servedByOf(rec), ...countOf(rec, "needNewer") };
+  }
+
+  async firstLinesPage(after?: string, opts?: { readonly signal?: AbortSignal }): Promise<FirstLinesPage> {
+    if (after !== undefined && (typeof after !== "string" || after === "")) throw new SaihmTransportError("firstLinesPage refused: an empty `after`");
+    const call = this.caller("firstLinesPage");
+    let raw: unknown;
+    try {
+      raw = await call("saihm_recall", after === undefined ? {} : { after }, opts?.signal !== undefined ? { signal: opts.signal } : undefined);
+    } catch (e) {
+      throw new SaihmTransportError("firstLinesPage: saihm_recall failed", e);
+    }
+    const rec = asRecord(raw), { mode, memories, firstLines, next } = rec;
+    if (mode !== "first-lines") throw new SaihmTransportError("firstLinesPage: the answer isn't the list of first lines (its `mode` says otherwise, or nothing) — fail-closed");
+    if (memories !== undefined && !(Array.isArray(memories) && memories.length === 0)) throw new SaihmTransportError("firstLinesPage: the answer carries memories — a recall, not the list of first lines; fail-closed");
+    if (!Array.isArray(firstLines)) throw new SaihmTransportError("firstLinesPage: the answer has no `firstLines` array — fail-closed");
+    if (next !== null && (typeof next !== "string" || next === "")) throw new SaihmTransportError("firstLinesPage: `next` is stated neither as null nor as a cursor — fail-closed");
+    const rows = firstLines.map((r): FirstLineRow => {
+      const { cellId, seq, firstLine, copy } = asRecord(r);
+      if (typeof cellId !== "string" || cellId === "") throw new SaihmTransportError("firstLinesPage: a listed memory has no cellId — fail-closed");
+      if (seq !== null && (typeof seq !== "string" || !DECIMAL.test(seq))) throw new SaihmTransportError("firstLinesPage: a listed memory's seq is neither null nor decimal — fail-closed");
+      if (firstLine !== undefined && typeof firstLine !== "string") throw new SaihmTransportError("firstLinesPage: a first line that is no text — fail-closed");
+      return { cellId, seq, ...(firstLine !== undefined ? { firstLine } : {}), ...(copy === undefined && firstLine !== undefined ? {} : { copy: copy === "older" ? copy : "none" }) };
+    });
+    return { rows, next, ...countOf(rec, "total"), ...countOf(rec, "notLoaded"), ...countOf(rec, "needNewer"), ...asOfOf(rec) };
   }
 
   async readShared(

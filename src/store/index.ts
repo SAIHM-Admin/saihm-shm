@@ -18,7 +18,7 @@ export type {
   WarmVerifyStats,
   WarmVerifyMismatch,
 } from "./warm_index.js";
-export { acquireWriterLock, StoreLockedError, WRITER_LOCK_FILENAME, pidIsAlive } from "./writer_lock.js";
+export { acquireWriterLock, acquireWriterLockWithin, StoreLockedError, WRITER_LOCK_FILENAME, pidIsAlive } from "./writer_lock.js";
 export type { WriterLock, WriterLockHolder, WriterLockOptions, WriterLockRefusal } from "./writer_lock.js";
 export { StateDirExposedError, inspectStateDir, stateDirExposure } from "./state_dir.js";
 export type { StateDirExposure } from "./state_dir.js";

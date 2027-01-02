@@ -1,9 +1,13 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readlinkSync, readSync, statSync, unlinkSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readlinkSync, readSync, rmSync, statSync, unlinkSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { performance } from "node:perf_hooks";
 import { checkEntitlement, EntitlementError, type CheckEntitlementOptions, type Entitlement, type SubscriptionSource } from "../entitlement/entitlement.js";
 import { MarkdownDirPort, markdownSelection, selectedFileMeta } from "../adapter/markdown_dir_port.js";
+import type { MemoriesSettings, MemoriesState } from "./memories_settings.js";
+import { ErasedByAnyone } from "../erasure/erased_here.js";
+import { MADE_FROM_FILE, MadeFrom } from "../service/made_from.js";
+import { LOOK_AT_START_MS, LOOK_EVERY_MS, OwnMemories, SourcesAlone, promptsWithMemories, recallsWithMemories, type LooksAtSaihm, type OwnMemoriesOptions } from "./memories.js";
 import { readAhead } from "../retrieval/inside.js";
 import type { Scope } from "../retrieval/scope.js";
 import type { LifecycleStamp } from "../retrieval/thread_lifecycle.js";
@@ -25,7 +29,7 @@ import type { Reranker } from "../rerank/types.js";
 import { McpSaihmClient } from "../saihm_client/mcp_client.js";
 import { connectSaihmStdio, type SaihmStdioOptions } from "../saihm_client/stdio_connection.js";
 import { NoSaihmIdentityError } from "../saihm_client/types.js";
-import { ServiceHandlers, type ServiceHealth, type ServiceOptions } from "../service/handlers.js";
+import { ServiceHandlers, type RecallRequest, type RecallResponse, type ServiceHealth, type ServiceOptions } from "../service/handlers.js";
 import { serveHttp, type HostHookHandler, type HttpService } from "../service/http.js";
 import { halfInNpx, inNpx } from "../host/in_npx.js";
 import { FOR_A_SESSION, SETTLED_MS, STOPPED, lift, noTry, stoppedByHand } from "../host/start_service.js";
@@ -33,7 +37,7 @@ import { ResidentSession } from "../service/resident.js";
 import { openMemorySession, type MemorySession } from "../session/memory_session.js";
 import { EncryptedIndexStore } from "../store/encrypted_store.js";
 import { StoreLockedError } from "../store/writer_lock.js";
-import { CONFIG_RESET, describePromptInEffect, projectsNow, promptRoomNote, promptSettingsInEffect, readConfigFile, worksAlike, type PromptInEffect, type ShmConfig } from "./config.js";
+import { CONFIG_RESET, configNow, describePromptInEffect, promptRoomNote, promptSettingsInEffect, readConfigFile, worksAlike, type PromptInEffect, type ShmConfig } from "./config.js";
 import {
   START_FREE, STORE_KEY_BYTES, claudeConfigDirProblem, claudeFolderProblem, claudeFolderUnresolved, claudeProjectDir, claudeProjectDirs, homePaths, nodeVersionProblem, packageRoot, readStoreKey, packageVersion, pathFact, printable, printableLine, shellWord, shmHome, storeKeyProblem,
 } from "./home.js";
@@ -74,6 +78,8 @@ export interface StartServiceOptions {
   readonly hook?: HostHookHandler;
   readonly hookFor?: (resident: ResidentSession) => HostHookHandler;
   readonly hookInputs?: () => HookInputRecord;
+  readonly memories?: MemoriesBeside;
+  readonly onClose?: () => Promise<void>;
   readonly onUse?: (health: boolean) => void;
   readonly onStopAsked?: (again: boolean) => void;
   readonly itself?: boolean;
@@ -179,7 +185,7 @@ export class HookInputTally {
   }
 }
 
-export type TieredHealth = ServiceHealth & { readonly tier: string; readonly version: string; readonly itself?: true; readonly hookInputs?: HookInputRecord };
+export type TieredHealth = ServiceHealth & { readonly tier: string; readonly version: string; readonly itself?: true; readonly hookInputs?: HookInputRecord; readonly memories?: MemoriesState };
 
 export interface RunningService {
   readonly socketPath: string;
@@ -187,6 +193,11 @@ export interface RunningService {
   health(): TieredHealth;
   close(): Promise<void>;
   endConnections(): void;
+}
+
+export interface MemoriesBeside {
+  readonly state: () => MemoriesState | undefined;
+  readonly recall: (req: RecallRequest, notes: RecallResponse) => Promise<RecallResponse>;
 }
 
 class TierReportingHandlers extends ServiceHandlers {
@@ -197,12 +208,19 @@ class TierReportingHandlers extends ServiceHandlers {
     private readonly tier: string,
     private readonly hookInputs?: () => HookInputRecord,
     private readonly itself = false,
+    private readonly memories?: MemoriesBeside,
   ) {
     super(resident, opts);
   }
 
+  override async recall(req: RecallRequest): Promise<RecallResponse> {
+    const notes = await super.recall(req);
+    return this.memories === undefined ? notes : this.memories.recall(req, notes);
+  }
+
   override health(): TieredHealth {
-    return { ...super.health(), tier: this.tier, version: this.version, ...(this.itself ? { itself: true as const } : {}), ...(this.hookInputs !== undefined ? { hookInputs: this.hookInputs() } : {}) };
+    const memories = this.memories?.state();
+    return { ...super.health(), tier: this.tier, version: this.version, ...(this.itself ? { itself: true as const } : {}), ...(this.hookInputs !== undefined ? { hookInputs: this.hookInputs() } : {}), ...(memories !== undefined ? { memories } : {}) };
   }
 }
 
@@ -247,7 +265,7 @@ export async function startService(conn: SaihmConnection, opts: StartServiceOpti
     if (opts.signal?.aborted === true) throw new StartAbortedError();
     if (opts.warm !== undefined) await warmUp(opts.warm, r, opts);
     const hook = opts.hookFor !== undefined ? opts.hookFor(r) : opts.hook;
-    const handlers = new TierReportingHandlers(r, opts.service ?? {}, entitlement.tier, opts.hookInputs, opts.itself);
+    const handlers = new TierReportingHandlers(r, opts.service ?? {}, entitlement.tier, opts.hookInputs, opts.itself, opts.memories);
     const http = await serveHttp(handlers, { socketPath: opts.socketPath, ...(hook !== undefined ? { hook } : {}), ...(opts.onStopAsked !== undefined ? { stop: opts.onStopAsked } : {}) });
     http.server.on("request", (req) => opts.onUse?.(req.url === "/health"));
     const endConnections = (): void => http.endConnections();
@@ -286,12 +304,12 @@ export async function startService(conn: SaihmConnection, opts: StartServiceOpti
       socketPath: opts.socketPath,
       tier: entitlement.tier,
       health: () => handlers.health(),
-      close: () => (closing ??= closeAll([closeListener, () => r.close(), () => conn.close()])),
+      close: () => (closing ??= closeAll([closeListener, () => opts.onClose?.() ?? Promise.resolve(), () => r.close(), () => conn.close()])),
       endConnections,
     };
   } catch (e) {
     const opened = resident;
-    await closeAll([...(opened !== undefined ? [() => opened.close()] : []), () => conn.close()]).catch(() => undefined);
+    await closeAll([() => opts.onClose?.() ?? Promise.resolve(), ...(opened !== undefined ? [() => opened.close()] : []), () => conn.close()]).catch(() => undefined);
     throw e;
   }
 }
@@ -373,12 +391,11 @@ export function reuseFor<T>(read: () => T, ms: number, now: () => number = () =>
   };
 }
 
-export const SAIHM_ENV_REMOVED: readonly string[] = Object.freeze(["SAIHM_EVENTS", "SAIHM_RECALL_CACHE_PATH"]);
+export const SAIHM_ENV_REMOVED: readonly string[] = Object.freeze(["SAIHM_EVENTS"]);
 
 export function saihmClientEnv(base: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...base };
   for (const name of SAIHM_ENV_REMOVED) delete env[name];
-  env["SAIHM_RECALL_CACHE"] = "0";
   return env;
 }
 
@@ -444,7 +461,10 @@ export interface ServeWiringInput {
   readonly saihmTimeouts?: Pick<SaihmStdioOptions, "timeoutMs" | "startTimeoutMs" | "closeGraceMs">;
   readonly onUnreadable?: (names: readonly string[]) => void;
   readonly onRecipeError?: (err: unknown) => void;
+  readonly onRecordError?: (err: unknown) => void;
   readonly projects?: () => readonly string[];
+  readonly memories?: () => MemoriesSettings | undefined;
+  readonly ownMemories?: Omit<OwnMemoriesOptions, "env" | "open" | "onList" | "listWanted" | "now"> & { readonly lookEveryMs?: number };
 }
 
 export interface ServeWiring {
@@ -459,6 +479,8 @@ export interface ServeWiring {
   readonly service: ServiceOptions;
   readonly guidance: boolean;
   readonly prompt: PromptInEffect;
+  readonly memories?: MemoriesBeside;
+  readonly close: () => Promise<void>;
 }
 
 interface ServedFolder {
@@ -473,6 +495,9 @@ const servedFolder = (d: string): ServedFolder => ({ admit: sessionsUnder(d), co
 
 const FULL_TEXT_TIME_MS = 1_000;
 const PROMPT_CUE_TIME_MS = 700;
+const MEMORY_CUE_TIME_MS = 300;
+const RECORD_WATCH_MS = 2_000;
+const MEMORIES_INDEX = "index-saihm";
 
 const MAX_OTHER_FOLDERS = 64;
 
@@ -480,7 +505,10 @@ export function serveWiring(w: ServeWiringInput): ServeWiring {
   const notes = w.config.notes;
   if (notes === null) throw new RangeError("serveWiring: the config names no notes folder");
   const claudeDir = w.config.claudeConfigDir;
-  const port = new MarkdownDirPort({ dir: notes, exclude: NOTES_EXCLUDE }), look = port.readIndex.bind(port);
+  const saihmEnv = w.saihmEnv ?? process.env, made = new MadeFrom({ home: w.home, erased: new ErasedByAnyone({ env: saihmEnv, homeDir: w.ownMemories?.homeDir ?? homedir() }), ...(w.onRecordError !== undefined ? { onError: w.onRecordError } : {}) });
+  if (made.damaged) w.onRecordError?.(new Error(`${MADE_FROM_FILE} isn't as SHM wrote it, and was begun anew: a note that was made from a memory, and doesn't say so itself any more, is shown`));
+  if (made.notRead !== undefined) w.onRecordError?.(new Error(`${MADE_FROM_FILE} can't be read (${made.notRead}); SHM tries again with each look at the notes: until then a note that was made from a memory, and doesn't say so itself any more, is shown`));
+  const port = new MarkdownDirPort({ dir: notes, exclude: NOTES_EXCLUDE, heldBack: made }), look = port.readIndex.bind(port);
   let left = "";
   port.readIndex = async () => {
     const at = Date.now(), index = await look(), { unreadable } = port.stats, its = unreadable.join("\n");
@@ -493,6 +521,23 @@ export function serveWiring(w: ServeWiringInput): ServeWiring {
   const reranker = w.reranker ?? new CrossEncoderReranker();
   const key = Buffer.from(w.key);
   const indexDir = join(w.home, "index");
+  if (w.config.memories === undefined) rmSync(join(w.home, MEMORIES_INDEX), { recursive: true, force: true });
+  const cells = w.config.memories === undefined ? undefined : new OwnMemories(w.config.memories, {
+    env: saihmEnv,
+    ...(w.ownMemories ?? {}),
+    ...(w.memories !== undefined ? { now: w.memories } : {}),
+    onList: (ids, agentIdHash, asOf) => made.listed(ids, agentIdHash, asOf),
+    listWanted: () => made.any,
+    open: (its, client, signal) => openMemorySession({
+      port: its,
+      entitlement: { status: () => untilStopped(client.status(), signal) },
+      embedder: signal !== undefined ? stoppableEmbedder(embedder, signal) : embedder,
+      store: new EncryptedIndexStore({ dir: join(w.home, MEMORIES_INDEX), keyBytes: key }),
+      ...productionSessionOptions({ reranker }),
+      erasureFeed: false,
+    }),
+  });
+  const saihm: LooksAtSaihm = cells ?? new SourcesAlone(made);
   const projectDirs = w.config.projects.map((p) => claudeProjectDirs(claudeDir, p));
   const transcriptDirs = projectDirs.map((dirs) => dirs.find((d) => pathFact(d, { follow: true }).kind === "dir") ?? dirs[0]!);
   let projects = w.config.projects;
@@ -531,22 +576,38 @@ export function serveWiring(w: ServeWiringInput): ServeWiring {
   const guidance = w.config.guidance === true;
   const prompt = promptSettingsInEffect(w.config.prompt);
   const hookTally = new HookInputTally();
-  let opened = 0;
+  let opened = 0, watching: NodeJS.Timeout | undefined;
   const recipes = new SessionRecipes({ file: join(w.home, "recipes.json"), onError: w.onRecipeError ?? (() => undefined) });
   return {
     transcriptDirs,
     compactCountOf,
     guidance,
     prompt,
-    freshness: reuseFor(() => port.freshness(), w.freshnessReuseMs ?? FRESHNESS_REUSE_MS),
+    freshness: reuseFor(() => {
+      saihm.lookAgain(w.ownMemories?.lookEveryMs ?? LOOK_EVERY_MS);
+      return port.freshness();
+    }, w.freshnessReuseMs ?? FRESHNESS_REUSE_MS),
     service: {
-      bodyNow: port.bodyNow, guidanceScope: guidanceScope(port), relevanceFloor: PRODUCTION_PROFILE.relevanceFloor, preactBudget: { maxItems: GUIDANCE_MAX_ITEMS }, preact: guidance,
+      bodyNow: port.bodyNow, mayShow: port.shown, guidanceScope: guidanceScope(port), relevanceFloor: PRODUCTION_PROFILE.relevanceFloor, preactBudget: { maxItems: GUIDANCE_MAX_ITEMS }, preact: guidance,
       recipes,
       promptsSet: { ...(w.config.prompt?.maxItems !== undefined ? { items: w.config.prompt.maxItems } : {}), ...(w.config.prompt?.maxBytes !== undefined ? { bytes: w.config.prompt.maxBytes } : {}) },
       stampOf: port.stampOf,
       changedAt: port.changedAt,
     },
+    ...(cells !== undefined ? { memories: { state: () => cells.state, recall: recallsWithMemories(cells, recipes) } } : {}),
+    close: async () => {
+      clearInterval(watching);
+      await saihm.close();
+    },
     warm: async (resident) => {
+      let held = made.version();
+      watching = setInterval(() => {
+        const now = made.version();
+        if (now === held) return;
+        held = now;
+        void resident.use(async () => undefined).catch(() => undefined);
+      }, w.ownMemories?.watchMs ?? RECORD_WATCH_MS);
+      watching.unref();
       await resident.use((session) => session.answerRetriever.select(WARM_QUERY, { maxK: 1 }));
       await reranker.score(WARM_QUERY, [{ cellId: "warm-1", text: WARM_QUERY }, { cellId: "warm-2", text: "a second passage, so the model scores a pair" }]);
     },
@@ -567,6 +628,7 @@ export function serveWiring(w: ServeWiringInput): ServeWiring {
       const signal = o?.signal;
       if (signal?.aborted === true) throw new BuildStoppedError();
       const client = new McpSaihmClient({ endpoint: "shm-serve", tenantId: "local", callTool: (name, args) => conn.callTool(name, args) });
+      saihm.begin(client);
       const session = await openMemorySession({
         port,
         entitlement: o?.entitlement ?? { status: () => untilStopped(client.status(), signal) },
@@ -579,47 +641,50 @@ export function serveWiring(w: ServeWiringInput): ServeWiring {
       void readAhead(port.texts(), () => opened === its && signal?.aborted !== true);
       return session;
     },
-    hookFor: (resident) =>
-      routeHostHooks({
-        adapter: new HostHookAdapter({
-          admitSession,
-          compactCountOf,
-          conversationOf,
-          assemble: async (cue, budget, scope, channel, sessionId) => {
-            const levers = channel === "turn" ? recipes.inEffect(sessionId).levers : {};
-            const found = await resident.use(
-              (session) =>
-                session
-                  .proactiveInjector({ ...(channel === "turn" ? { relevanceFloor: prompt.relevanceFloor, deriveCue: promptCues, cueTimeMs: levers.fullText === true ? FULL_TEXT_TIME_MS : PROMPT_CUE_TIME_MS, levers: pathOf(levers, "prompt") } : { relevanceFloor: PRODUCTION_PROFILE.relevanceFloor }), bodyNow: port.bodyNow })
-                  .assemble(cue, budget, undefined, scope),
-              { rebuildWaitMs: HOOK_REBUILD_WAIT_MS },
-            );
-            return levers.threads === true ? { ...found, injected: together(found.injected, port.stampOf) } : found;
-          },
-          notesIn: notes,
-          wholeMemory: (cellId) => `read ${join(notes, port.fileOf(cellId) ?? `${cellId}.md`)}`,
-          turn: { enabled: prompt.enabled, maxItems: prompt.maxItems, maxBytes: prompt.maxBytes, moreBytes: prompt.moreBytes },
-          turnFor: (sessionId) => {
-            const { levers, workstream } = recipes.inEffect(sessionId), its = w.config.prompt;
-            return {
-              ...(levers.items !== undefined && its?.maxItems === undefined ? { maxItems: levers.items } : {}),
-              ...(levers.tokens !== undefined && its?.maxBytes === undefined ? { maxBytes: 4 * levers.tokens, moreBytes: 0 } : {}),
-              ...(workstream !== undefined ? { scope: { name: `workstream:${workstream}`, admits: (id) => ofWorkstream(port.stampOf(id).thread, workstream) } } : {}),
-            };
-          },
-          action: guidance ? { maxItems: GUIDANCE_MAX_ITEMS, scope: guidanceScope(port) } : { enabled: false },
-          onTurn: (r) => hookTally.add(r),
-          onIgnored: (r) => hookTally.add(r),
-        }),
+    hookFor: (resident) => {
+      const notesHook = new HostHookAdapter({
+        admitSession,
+        compactCountOf,
+        conversationOf,
+        assemble: async (cue, budget, scope, channel, sessionId) => {
+          const levers = channel === "turn" ? recipes.inEffect(sessionId).levers : {};
+          const found = await resident.use(
+            (session) =>
+              session
+                .proactiveInjector({ ...(channel === "turn" ? { relevanceFloor: prompt.relevanceFloor, deriveCue: promptCues, cueTimeMs: levers.fullText === true ? FULL_TEXT_TIME_MS : PROMPT_CUE_TIME_MS, levers: pathOf(levers, "prompt") } : { relevanceFloor: PRODUCTION_PROFILE.relevanceFloor }), bodyNow: port.bodyNow })
+                .assemble(cue, budget, undefined, scope),
+            { rebuildWaitMs: HOOK_REBUILD_WAIT_MS },
+          );
+          return levers.threads === true ? { ...found, injected: together(found.injected, port.stampOf) } : found;
+        },
+        notesIn: notes,
+        wholeMemory: (cellId) => `read ${join(notes, port.fileOf(cellId) ?? `${cellId}.md`)}`,
+        turn: { enabled: prompt.enabled, maxItems: prompt.maxItems, maxBytes: prompt.maxBytes, moreBytes: prompt.moreBytes },
+        turnFor: (sessionId) => {
+          const { levers, workstream } = recipes.inEffect(sessionId), its = w.config.prompt;
+          return {
+            ...(levers.items !== undefined && its?.maxItems === undefined ? { maxItems: levers.items } : {}),
+            ...(levers.tokens !== undefined && its?.maxBytes === undefined ? { maxBytes: 4 * levers.tokens, moreBytes: 0 } : {}),
+            ...(workstream !== undefined ? { scope: { name: `workstream:${workstream}`, admits: (id) => ofWorkstream(port.stampOf(id).thread, workstream) } } : {}),
+          };
+        },
+        action: guidance ? { maxItems: GUIDANCE_MAX_ITEMS, scope: guidanceScope(port) } : { enabled: false },
+        onTurn: (r) => hookTally.add(r),
+        onIgnored: (r) => hookTally.add(r),
+      });
+      return routeHostHooks({
+        adapter: cells === undefined ? notesHook : promptsWithMemories(cells, notesHook, { admitSession, compactCountOf, conversationOf, recipes, set: w.config.prompt, prompt, cueTimeMs: MEMORY_CUE_TIME_MS }),
         sessionStart: {
           handle: async (payload) => {
             hookTally.add({ eventName: "SessionStart", outcome: "ignored", reason: "session-start" });
-            const source = (payload as { readonly source?: unknown } | null | undefined)?.source;
-            if (source !== "clear" && source !== "compact") lift(w.home);
+            saihm.lookAgain(LOOK_AT_START_MS);
+            const began = (payload as { readonly source?: unknown } | null | undefined)?.source;
+            if (began !== "clear" && began !== "compact") lift(w.home);
             return undefined;
           },
         },
-      }),
+      });
+    },
     hookInputs: () => hookTally.snapshot(),
   };
 }
@@ -891,7 +956,7 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
   let warm: ((resident: ResidentSession) => Promise<unknown>) | undefined;
   let service: ServiceOptions | undefined;
   let hookFor = deps.hookFor;
-  let hookInputs: (() => HookInputRecord) | undefined;
+  let hookInputs: (() => HookInputRecord) | undefined, memories: MemoriesBeside | undefined, onClose: (() => Promise<void>) | undefined;
   let replaces = false;
   const isTaken = async (at: string): Promise<boolean> => {
     const there = await probeService(at, 1000);
@@ -945,13 +1010,15 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
       io.err(`shm serve: ${key.problem}; run shm setup; nothing was started`);
       return 1;
     }
-    const wiring = serveWiring({
+    const now = configNow(paths.config, config, env.uid), wiring = serveWiring({
       config,
       home: paths.home,
       key: key.key,
       clientVersion: packageVersion(packageRoot()),
-      projects: projectsNow(paths.config, config, env.uid),
+      projects: () => now().projects,
+      memories: () => now().memories,
       onUnreadable: (names) => io.err(`shm serve: ${names.length === 0 ? "every note can be read again" : `left out, because ${names.length === 1 ? "it" : "they"} can't be read: ${names.slice(0, 5).map((name) => shown(name)).join(", ")}${names.length > 5 ? ` and ${names.length - 5} more` : ""}`}`),
+      onRecordError: (e) => io.err(`shm serve: what the notes were made from (${shown(join(paths.home, MADE_FROM_FILE))}): ${shown((e as Error)?.message ?? String(e))}`),
       onRecipeError: (e) => io.err(`shm serve: the recipes that the sessions chose (${shown(join(paths.home, "recipes.json"))}): ${shown((e as Error)?.message ?? String(e))}`),
       ...(deps.embedder !== undefined ? { embedder: deps.embedder } : {}),
       ...(deps.reranker !== undefined ? { reranker: deps.reranker } : {}),
@@ -969,6 +1036,8 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
     if (hookFor === undefined && deps.hook === undefined) {
       hookFor = wiring.hookFor;
       hookInputs = wiring.hookInputs;
+      memories = wiring.memories;
+      onClose = wiring.close;
       transcripts = { base: join(config.claudeConfigDir, "projects"), dirs: wiring.transcriptDirs, guidance: wiring.guidance, prompt: wiring.prompt, notes: config.notes };
     }
     const cache = await shmModelCacheDir(env.xdgCacheHome, env.homeDir);
@@ -1138,6 +1207,8 @@ export async function runServe(argv: readonly string[], ioIn: ServeIo, deps: Ser
         ...(service !== undefined ? { service } : {}),
         ...(hookFor !== undefined ? { hookFor } : deps.hook !== undefined ? { hook: deps.hook } : {}),
         ...(hookInputs !== undefined ? { hookInputs } : {}),
+        ...(memories !== undefined ? { memories } : {}),
+        ...(onClose !== undefined ? { onClose } : {}),
         onUse: (health) => void (health ? healthAsked++ : (usedAt = performance.now())),
         itself: idleHours !== undefined,
         onStopAsked: (again) => {

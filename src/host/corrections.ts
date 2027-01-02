@@ -1,17 +1,20 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, readSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { describeDocument, listedUnder, parseFrontmatter } from "../adapter/frontmatter.js";
+import { SOURCE_KEYS, describeDocument, listedUnder, parseFrontmatter } from "../adapter/frontmatter.js";
 import { markdownSelection, selectsEntry, selectsSize } from "../adapter/markdown_files.js";
 import { buildCorrectionsContext } from "../answer/context.js";
 import { modelSafeText } from "../cli/recall.js";
 import { DEFAULT_RECIPE } from "../levers/recipes.js";
 import { nameKey } from "../retrieval/replaced.js";
+import { ErasedByAnyone } from "../erasure/erased_here.js";
+import { MadeFrom, calledIn, madeFrom } from "../service/made_from.js";
 import { SessionRecipes, type InEffect } from "../service/session_recipes.js";
 import { writeFileAtomic } from "../store/atomic_write.js";
 import { homeBefore, publishedAs } from "./down_notice.js";
 import type { Brief } from "./client.js";
+import { STOPPED } from "./start_service.js";
 import { HELPER_TOLD_BYTES, MOST_TOLD_BYTES, type Began } from "./session_start_event.js";
 
 export const NOT_NOTES: readonly string[] = ["MEMORY.md"];
@@ -25,6 +28,13 @@ const isOne = (words: string): ((status: string) => boolean) => {
 };
 const isEnd = isOne(ENDED), isHold = isOne(HOLDS);
 const STAMPS = /^\uFEFF?(?:[\s|,;]*[\w-]{1,40}[ \t]*[:=][ \t]*[^\s|,;]{1,200}(?=[\s|,;]|$)){1,12}[\s|,;]*$/;
+function endOf(keys: ReadonlyMap<string, string>): string {
+  const its = (key: string): string => (keys.get(key) ?? "").replace(/^["'\s]+|["'\s]+$/g, "").toLowerCase();
+  if (/^(?:true|yes)$/.test(its("archived"))) return "archived";
+  if (/^(?:false|no)$/.test(its("active"))) return "inactive";
+  const day = ["expires", "expired", "valid_until"].map((key) => /^\d{4}-\d\d-\d\d/.exec(its(key))?.[0]).find((d) => d !== undefined && Date.parse(d) + 24 * 3_600_000 <= Date.now());
+  return day === undefined ? "" : `expired ${day}`;
+}
 const NOTHING = /^["']?(?:none|null|nothing|nobody|no|false|n\/?a|-+|~|\{\s*\}|\[\s*\])?["']?$/i;
 
 export interface Correction {
@@ -53,8 +63,18 @@ function headOf(path: string, buffer: Buffer, most: (size: number) => boolean): 
   }
 }
 
+export interface HeldNotes {
+  learn(docs: readonly { readonly cellId: string; readonly from: readonly string[] }[], all: Iterable<string>): void;
+  readonly any?: boolean;
+  holds(cellId: string, from: readonly string[]): boolean;
+}
+export function madeFromIn(home: string, { env = process.env, homeDir = homedir() }: { readonly env?: Readonly<Record<string, string | undefined>>; readonly homeDir?: string } = {}): MadeFrom {
+  return new MadeFrom({ home, erased: new ErasedByAnyone({ env, homeDir }), readOnly: true });
+}
+
 export interface Looked {
   readonly corrections: readonly Correction[];
+  readonly held: readonly string[];
   readonly all: boolean;
 }
 
@@ -81,14 +101,16 @@ interface Head {
 }
 type Known = Head & { readonly at: number; readonly mark: string };
 function headIn(head: string): Head {
-  const { docType, stamp, label, epoch, supersedes = [] } = describeDocument(head, SAYS_CHARS + 1), line = inOneLine(label), { frontmatter, keys } = parseFrontmatter(head), stamps = STAMPS.test(head.slice(0, 2_000).split(/\r?\n/, 1)[0]!), status = inOneLine(((stamps ? stamp.status : keys.get("status")) ?? "").slice(0, 200).replace(/^["'[\s]+|["'\]\s]+$/g, ""));
+  const { docType, stamp, label, epoch, supersedes = [] } = describeDocument(head, SAYS_CHARS + 1), line = inOneLine(label), { frontmatter, keys } = parseFrontmatter(head), stamps = STAMPS.test(head.slice(0, 2_000).split(/\r?\n/, 1)[0]!), said = inOneLine(((stamps ? stamp.status : keys.get("status")) ?? "").slice(0, 200).replace(/^["'[\s]+|["'\]\s]+$/g, "")), status = said === "" || isHold(said) ? endOf(keys) : said;
   const kind = frontmatter.size > 0 ? /^\W*(\w+)/.exec(keys.get("kind") ?? "")?.[1]?.toLowerCase() : stamps ? stamp.kind : undefined, named = inOneLine(keys.get("title") ?? keys.get("name") ?? "");
   return {
-    says: line === "" ? cut(named) : label.length > SAYS_CHARS && line.length <= SAYS_CHARS ? `${line}…` : cut(line), at: epoch !== undefined ? epoch * 3_600_000 : undefined, status: isHold(status) ? "" : cut(status, 60), ended: isEnd(status),
-    correction: isCorrection(docType, kind), older: supersedes, newer: listedUnder({ keys }, "superseded_by").filter((name) => !NOTHING.test(name)),
+    says: line === "" ? cut(named) : label.length > SAYS_CHARS && line.length <= SAYS_CHARS ? `${line}…` : cut(line), at: epoch !== undefined ? epoch * 3_600_000 : undefined, status: cut(status, 60), ended: isEnd(status),
+    correction: isCorrection(docType, kind), older: supersedes, newer: ["superseded_by", "replaced_by"].flatMap((key) => listedUnder({ keys }, key)).filter((name) => !NOTHING.test(name)),
   };
 }
 const MATTERS = /feedback|directive|supersede/i;
+const SOURCED = new RegExp(`^[ \\t]*["']?(?:${[...SOURCE_KEYS, "free_of"].join("|").replace(/_/g, "[-_]")})["']?[ \\t]*:`, "im");
+const fromOf = (text: string): readonly string[] => (SOURCED.test(text) ? madeFrom(text) : calledIn(text));
 const SPEAKS = /^\uFEFF?(?:---|\S+[:=])/;
 
 export function startNotes(notes: Iterable<{ readonly cellId: string; readonly text: string }>): readonly string[] {
@@ -102,25 +124,30 @@ export function startNotes(notes: Iterable<{ readonly cellId: string; readonly t
   return names.sort();
 }
 
-export function correctionsIn(dir: string, o: { readonly longestMs?: number; readonly noted?: Noted | undefined } = {}): Looked {
+export function correctionsIn(dir: string, o: { readonly longestMs?: number; readonly noted?: Noted | undefined; readonly held?: HeldNotes } = {}): Looked {
   const end = performance.now() + (o.longestMs ?? LONGEST_MS), over = (): boolean => performance.now() > end, buffer = Buffer.alloc(LONGEST_HEAD_BYTES), selection = markdownSelection({ exclude: NOT_NOTES });
   const files = new Map(readdirSync(dir, { withFileTypes: true }).filter((entry) => selectsEntry(selection, entry)).map(({ name }) => [name.replace(/\.md$/i, ""), name])), ids = new Map([...files.keys()].map((id) => [nameKey(id), id]));
   const idOf = (name: string): string | undefined => { const plain = name.trim().replace(/^.*\//, "").replace(/\.md$/i, ""); return files.has(plain) ? plain : ids.get(nameKey(name)); };
-  const heads = new Map<string, Known>(), after = new Map<string, Set<string>>();
+  const texts = new Map<string, NonNullable<ReturnType<typeof headOf>>>(), heads = new Map<string, Known>(), after = new Map<string, Set<string>>();
   let all = true;
-  const read = (id: string, plain: boolean): Known | undefined => {
-    const its = heads.get(id);
-    if (its !== undefined) return its;
+  const open = (id: string): ReturnType<typeof headOf> => {
     try {
-      const file = headOf(join(dir, files.get(id)!), buffer, (size) => selectsSize(selection, size));
-      if (file === undefined || (!plain && !SPEAKS.test(file.text))) return undefined;
-      const head = headIn(file.text), known = { ...head, at: head.at ?? file.written, mark: createHash("sha256").update(file.text).digest("base64") };
-      heads.set(id, known);
-      return known;
+      const file = texts.get(id) ?? headOf(join(dir, files.get(id)!), buffer, (size) => selectsSize(selection, size));
+      if (file !== undefined) texts.set(id, file);
+      return file;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") all = false;
       return undefined;
     }
+  };
+  const read = (id: string, plain: boolean): Known | undefined => {
+    const its = heads.get(id);
+    if (its !== undefined) return its;
+    const file = open(id);
+    if (file === undefined || (!plain && !SPEAKS.test(file.text)) || o.held?.holds(id, fromOf(file.text)) === true) return undefined;
+    const head = headIn(file.text), known = { ...head, at: head.at ?? file.written, mark: createHash("sha256").update(file.text).digest("base64") };
+    heads.set(id, known);
+    return known;
   };
   const look = (id: string): void => {
     const head = read(id, false), replaced = (old: string | undefined, by: string | undefined): void => void (old !== undefined && by !== undefined && old !== by && after.set(old, (after.get(old) ?? new Set()).add(by)));
@@ -129,7 +156,7 @@ export function correctionsIn(dir: string, o: { readonly longestMs?: number; rea
   };
   const first = new Set(o.noted?.names.filter((id) => files.has(id))), since = o.noted === undefined ? -Infinity : o.noted.at - COARSE_MS, others: { readonly id: string; readonly came: number }[] = [];
   const time = (): boolean => !over() || (all = false);
-  for (const id of first) if (time()) look(id);
+  for (const id of first) if (time()) open(id);
   for (const [id, file] of files) {
     if (first.has(id) || !time()) continue;
     try {
@@ -138,7 +165,9 @@ export function correctionsIn(dir: string, o: { readonly longestMs?: number; rea
     } catch {
     }
   }
-  for (const { id } of others.sort((a, b) => b.came - a.came)) if (time()) look(id);
+  for (const { id } of others.sort((a, b) => b.came - a.came)) if (time()) open(id);
+  o.held?.learn(Array.from(texts, ([cellId, { text }]) => ({ cellId, from: fromOf(text) })), files.keys());
+  for (const id of [...texts.keys()]) look(id);
   const holds = (id: string): boolean => { const its = read(id, true); return its !== undefined && its.says !== "" && its.status === ""; }, known = new Map<string, boolean>();
   const stands = (id: string): boolean => {
     let its = known.get(id);
@@ -186,7 +215,7 @@ export function correctionsIn(dir: string, o: { readonly longestMs?: number; rea
     }
   }
   const marks = new Set<string>();
-  return { corrections: [...told.values()].sort((a, b) => b.at - a.at || (a.name < b.name ? -1 : 1)).filter(({ mark }) => !marks.has(mark) && marks.add(mark)).map(({ name, says }) => ({ name, says })), all };
+  return { corrections: [...told.values()].sort((a, b) => b.at - a.at || (a.name < b.name ? -1 : 1)).filter(({ mark }) => !marks.has(mark) && marks.add(mark)).map(({ name, says }) => ({ name, says })), held: o.held === undefined || o.held.any === false ? [] : [...files.keys()].filter((id) => o.held!.holds(id, [])).sort(), all };
 }
 
 export function inFull(corrections: readonly Correction[], most: number): number {
@@ -204,7 +233,7 @@ function namesOf(names: readonly string[]): string {
   return `${some.join(", ")}${some.length < names.length ? ` and ${names.length - some.length} more` : ""}`;
 }
 
-export function correctionsText({ corrections, all }: Looked, dir: string, whose?: string, most = MOST_TOLD_BYTES, to: "session" | "again" | "helper" = "session"): string | undefined {
+export function correctionsText({ corrections, all }: Omit<Looked, "held">, dir: string, whose?: string, most = MOST_TOLD_BYTES, to: "session" | "again" | "helper" = "session"): string | undefined {
   const where = modelSafeText(dir), earlier = to === "helper" ? "" : " Where an earlier list in this session has one that isn't here, open its note before you follow it: it may have changed or ended.";
   if (corrections.length === 0) return all && to !== "again" ? undefined : `${all ? `SHM found no corrections by the user in the notes in ${where} now.` : `SHM couldn't look at every note in ${where} for corrections by the user, and found none so far.`}${to === "again" ? earlier : ""}`;
   const next = inFull(corrections, most), lines = corrections.slice(0, next).map(({ name, says }) => lineOf(name, says)), left = corrections.slice(next).map(({ name }) => name);
@@ -217,6 +246,33 @@ export function askText(shm: string, prompts: boolean): string {
     `${prompts ? "SHM brings notes that fit with each prompt. More of them at any time" : "Notes from earlier work are in SHM"}: ${shm} recall "<question>"; with --recipe deep-recall it reads the full texts, with --recipe fast-and-lean it brings the least.` +
     (prompts ? ` ${shm} recipe <name> switches this session.` : "")
   );
+}
+
+const SOURCES_TEXT = "A note made from a SAIHM memory says so in its front matter, sources: <cell id>, and one made from such a note names the same ids. Once that memory is erased, SHM no longer shows them.";
+
+export const heldText = (held: number, shm: string, unread?: string): string | undefined =>
+  held === 0 ? undefined : unread !== undefined ? `SHM can't read SAIHM's record of erased memories on this computer (${modelSafeText(unread)}). Until it can, it shows no note that names a memory: ${held} now.` : `SHM no longer shows ${held === 1 ? "a note" : `${held} notes`}: a SAIHM memory that ${held === 1 ? "it was" : "they were"} made from has been erased. "${shm} report" names ${held === 1 ? "it, and says what you can do with it" : "them, and says what you can do with them"}.`;
+
+export const namesIt = (index: string, note: string): boolean =>
+  [note, encodeURI(note)].some((name) => [`${name}.md`, `](${name})`, `[[${name}]]`, `[[${name}|`, `[[${name}#`].some((written) => {
+    for (let at = index.indexOf(written); at >= 0; at = index.indexOf(written, at + 1)) if (at === 0 || !/[\p{L}\p{N}_-]/u.test(index[at - 1]!) || !/^[\p{L}\p{N}]/u.test(written)) return true;
+    return false;
+  }));
+
+export const textOf = (path: string): string => {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return "";
+  }
+};
+
+export function heldForAgent(held: readonly string[], dir: string, shm: string, helper: boolean, unread?: string): string | undefined {
+  if (held.length === 0) return undefined;
+  if (unread !== undefined) return `SHM can't read SAIHM's record of erased memories on this computer now, so it can't tell which notes may still be used, and shows none that names a memory. ${helper ? "Don't use such a note." : "Ask the user before you use such a note."}`;
+  const index = textOf(join(dir, "MEMORY.md")), named = held.filter((id) => namesIt(index, id)), n = held.length, one = n === 1, others = n - named.length, [it, its] = one ? ["it", "its line"] : ["them", "their lines"];
+  if (named.length === 0) return `${n} ${one ? "note" : "notes"} in ${modelSafeText(dir)} ${one ? "was" : "were"} made from a SAIHM memory that has been erased since. Before you open a note there that SHM didn't bring, "${shm} report" says whether it is ${one ? "that one" : "one of them"}: don't use ${one ? "it" : "those"}${helper ? "" : `, and offer the user to delete ${it}`}.`;
+  return `${one ? "This note was" : "These notes were"} made from a SAIHM memory that has been erased since: ${namesOf(named.map((id) => `${inOneLine(id)}.md`))}${others === 0 ? "" : `, and ${others} more that MEMORY.md doesn't name ("${shm} report" does)`}. Don't read ${it}, and use nothing of ${it} or of ${its} in MEMORY.md.${helper ? "" : ` Offer the user to delete ${one ? "the file and that line" : "the files and those lines"}.`}`;
 }
 
 export function recipeText({ recipe, own, workstream, from }: InEffect, shm: string, helper: boolean): string | undefined {
@@ -239,12 +295,16 @@ export function briefFor(socket: string | undefined, { eventName, source, whose,
   const home = dirname(socket), config = readJson(join(home, "config.json")), helper = eventName === "SubagentStart";
   const prompts = (config?.["prompt"] as { readonly enabled?: unknown } | null | undefined)?.enabled !== false, most = helper ? config?.["helperMaxBytes"] ?? HELPER_TOLD_BYTES : MOST_TOLD_BYTES;
   if (config === undefined || config["brief"] === false || (!prompts && config["guidance"] !== true) || typeof most !== "number" || most === 0) return undefined;
-  const dir = config["notes"];
-  let told: string | undefined;
+  const dir = config["notes"], published = publishedAs(packageJson), shm = `${homeBefore(socket, homeDir)}${published === undefined ? "shm" : `npx -y ${published}`}`;
+  let told: string | undefined, person: string | undefined, held: string | undefined;
   try {
-    if (typeof dir === "string") told = correctionsText(correctionsIn(dir, { noted: notedIn(home, dir, now()) }), dir, whose, most, helper ? "helper" : source === "startup" || source === "clear" ? "session" : "again");
+    const made = madeFromIn(home, { homeDir }), looked = typeof dir === "string" ? correctionsIn(dir, { noted: notedIn(home, dir, now()), held: made }) : undefined;
+    if (looked !== undefined) told = correctionsText(looked, dir as string, whose, most, helper ? "helper" : source === "startup" || source === "clear" ? "session" : "again");
+    if (looked !== undefined) held = heldForAgent(looked.held, dir as string, shm, helper, made.unread);
+    if (looked !== undefined && !helper && source === "startup") person = heldText(looked.held.length, shm, made.unread);
   } catch {
   }
-  const published = publishedAs(packageJson), shm = `${homeBefore(socket, homeDir)}${published === undefined ? "shm" : `npx -y ${published}`}`, recipe = recipeText(new SessionRecipes({ file: join(home, "recipes.json"), readOnly: true, now }).inEffect(session), shm, helper);
-  return { context: [told, askText(shm, !helper && prompts), recipe].filter((t) => t !== undefined).join("\n\n") };
+  const recipe = recipeText(new SessionRecipes({ file: join(home, "recipes.json"), readOnly: true, now }).inEffect(session), shm, helper);
+  const stopped = !helper && prompts && (source === "clear" || source === "compact") && existsSync(join(home, STOPPED));
+  return { context: [told, askText(shm, !helper && prompts && !stopped) + (stopped ? ` SHM's service was stopped, so no notes come with your prompts: ${shm} start starts it, and so does the next session.` : "") + ` ${SOURCES_TEXT}`, held, recipe].filter((t) => t !== undefined).join("\n\n"), ...(person !== undefined ? { person } : {}) };
 }

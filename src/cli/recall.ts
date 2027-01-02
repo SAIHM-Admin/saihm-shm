@@ -82,6 +82,8 @@ export interface RecalledMemory {
   readonly partial?: true;
   readonly textUnavailable?: TextUnavailable;
   readonly textUnavailableCause?: string;
+  readonly saihm?: true;
+  readonly undated?: true;
   readonly derived?: true;
   readonly supersededBy?: string;
   readonly retiredBy?: string;
@@ -106,6 +108,7 @@ export interface RecallOutcome {
   readonly workstream?: string;
   readonly workstreams?: readonly { readonly workstream: string; readonly notes: number; readonly status: string | null }[];
   readonly pointed?: readonly PointedAt[];
+  readonly memoriesMissing?: true;
   readonly map?: readonly string[];
   readonly asOf?: string;
   readonly since?: readonly { readonly cellId: string; readonly changed: string }[];
@@ -311,6 +314,8 @@ interface RankedHit {
   readonly cellId: string;
   readonly rank: number;
   readonly score?: number;
+  readonly saihm?: true;
+  readonly undated?: true;
   readonly derived?: true;
   readonly supersededBy?: string;
   readonly retiredBy?: string;
@@ -325,7 +330,7 @@ interface RankedHit {
 
 const said = (v: unknown): string | undefined => (typeof v === "string" && v.trim() !== "" ? capChars(visibleText(v, false), 200).text : undefined);
 const some = (v: unknown, most: number): readonly unknown[] => (Array.isArray(v) ? v.slice(0, most) : []);
-function besideOf(o: Record<string, unknown>): Pick<RecallOutcome, "recipe" | "workstream" | "workstreams" | "pointed" | "map" | "since"> {
+function besideOf(o: Record<string, unknown>): Pick<RecallOutcome, "recipe" | "workstream" | "workstreams" | "pointed" | "map" | "since" | "memoriesMissing"> {
   const recipe = said(o["recipe"]), workstream = said(o["workstream"]);
   const workstreams = some(o["workstreams"], MAX_K).flatMap((w) => { const one = w as { workstream?: unknown; notes?: unknown; status?: unknown } | null, name = said(one?.workstream); return name === undefined || typeof one?.notes !== "number" ? [] : [{ workstream: name, notes: one.notes, status: said(one.status) ?? null }]; });
   const pointed = some(o["pointed"], MAX_K).flatMap((p) => {
@@ -334,7 +339,7 @@ function besideOf(o: Record<string, unknown>): Pick<RecallOutcome, "recipe" | "w
   });
   const map = some(o["map"], 10).flatMap((l) => (typeof l === "string" ? [capChars(visibleText(l, false), 1_000).text] : []));
   const since = some(o["since"], MAX_K).flatMap((x) => { const one = x as { cellId?: unknown; changed?: unknown } | null, cellId = said(one?.cellId); return cellId === undefined || typeof one?.changed !== "string" || !/^\d{4}-\d\d-\d\d$/.test(one.changed) ? [] : [{ cellId, changed: one.changed }]; });
-  return { ...(recipe !== undefined ? { recipe } : {}), ...(since.length > 0 ? { since } : {}), ...(workstream !== undefined ? { workstream } : {}), ...(workstreams.length > 0 ? { workstreams } : {}), ...(pointed.length > 0 ? { pointed } : {}), ...(map.length > 0 ? { map } : {}) };
+  return { ...(recipe !== undefined ? { recipe } : {}), ...(since.length > 0 ? { since } : {}), ...(workstream !== undefined ? { workstream } : {}), ...(workstreams.length > 0 ? { workstreams } : {}), ...(pointed.length > 0 ? { pointed } : {}), ...(map.length > 0 ? { map } : {}), ...(o["memoriesMissing"] === true ? { memoriesMissing: true } : {}) };
 }
 
 function parseRecallReply(text: string): { readonly hits: RankedHit[]; readonly textMode: boolean; readonly k: number | undefined; readonly beside: ReturnType<typeof besideOf> } | string {
@@ -373,6 +378,8 @@ function parseRecallReply(text: string): { readonly hits: RankedHit[]; readonly 
       cellId,
       rank,
       ...(typeof o["score"] === "number" ? { score: o["score"] } : {}),
+      ...(o["saihm"] === true ? { saihm: true as const } : {}),
+      ...(o["undated"] === true ? { undated: true as const } : {}),
       ...(o["derived"] === true ? { derived: true as const } : {}),
       ...(typeof supersededBy === "string" ? { supersededBy } : {}),
       ...(typeof retiredBy === "string" ? { retiredBy } : {}),
@@ -392,6 +399,8 @@ function toMemory(h: RankedHit, textMode: boolean): RecalledMemory {
     cellId: h.cellId,
     rank: h.rank,
     ...(h.score !== undefined ? { score: h.score } : {}),
+    ...(h.saihm === true ? { saihm: true as const } : {}),
+    ...(h.undated === true ? { undated: true as const } : {}),
     ...(h.derived === true ? { derived: true as const } : {}),
     ...(h.supersededBy !== undefined ? { supersededBy: h.supersededBy } : {}),
     ...(h.retiredBy !== undefined ? { retiredBy: h.retiredBy } : {}),
@@ -454,6 +463,7 @@ export interface RecallJson {
   readonly map?: RecallOutcome["map"];
   readonly asOf?: string;
   readonly since?: RecallOutcome["since"];
+  readonly memoriesMissing?: true;
   readonly recipeUnknown?: true;
   readonly textFailure?: string;
 }
@@ -465,6 +475,8 @@ export function toJson(o: RecallOutcome): RecallJson {
 
 export function memoryMarks(m: RecalledMemory): readonly string[] {
   const marks: string[] = [];
+  if (m.saihm === true) marks.push("SAIHM memory: saihm_recall with this cellId reads the whole of it");
+  if (m.undated === true) marks.push("when it was saved isn't known, so it can be newer");
   if (m.derived === true) marks.push("derived");
   if (m.supersededBy !== undefined) marks.push(`superseded by ${displayId(m.supersededBy)}`);
   if (m.retiredBy !== undefined) marks.push(`retired by ${displayId(m.retiredBy)}`);
@@ -483,10 +495,18 @@ export function besideLines(o: RecallOutcome): readonly string[] {
     ...(o.workstreams !== undefined ? [`Workstreams: ${o.workstreams.map((w) => `${displayId(w.workstream)}: ${w.notes} ${w.notes === 1 ? "note" : "notes"}, ${w.status ?? "no status"}`).join("; ")}`] : []),
     ...(o.map !== undefined ? [`All notes: ${o.map.join("; ")}`] : []),
     ...(o.since !== undefined ? [`Left out, because they were written or changed later: ${o.since.map((x) => `${displayId(x.cellId)} (${x.changed})`).join(", ")}. What stood in them before isn't kept.`] : []),
+    ...(o.memoriesMissing === true ? ["The SAIHM memories, which are searched with the notes, didn't answer in time: these are the notes alone. Ask again in a moment, or read one with saihm_recall."] : []),
     ...(o.recipeUnknown === true ? ["The running service is older and knows no recipes and no workstreams, so it looked among all notes in its usual way: run shm setup again. It starts the newer one, or says how where you started this one yourself."] : []),
   ];
 }
 export const partName = (p: PointedAt): string => `${p.to}:${p.lines[0]}-${p.lines[1]}`;
+
+const words = (line: string): string => line.replace(/[^\p{L}\p{N}]+/gu, " ").trim().toLowerCase();
+function excerptsOf({ text, passage, others = [], saihm }: RecalledMemory): readonly string[] {
+  const { keys, body } = parseFrontmatter(text!.startsWith(SHOWN_BOM) ? text!.slice(SHOWN_BOM.length) : text!), head = excerpt(keys.get("description") ?? (saihm === true ? body.trimStart().split("\n", 1)[0]! : ""));
+  const its = passage !== undefined ? excerpt(passage, PASSAGE_MAX_CHARS) : head !== "" && body.trim() === "" ? "" : excerpt(excerptSource(text!)), [a, b] = [head, its].map((line) => words(line.replace(/…$/, ""))) as [string, string];
+  return [...(b.includes(a) ? [] : [head]), ...(a !== b && a.includes(b) ? [] : [its]), ...others.map((o) => excerpt(o, PASSAGE_MAX_CHARS))];
+}
 
 export function renderRecallText(o: RecallOutcome): string {
   if (o.memories.length === 0) return [`No memories matched ${quoteLine(o.query)}${o.asOf !== undefined ? ` as known on ${displayId(o.asOf)}` : ""}.`, ...besideLines(o)].join("\n") + "\n";
@@ -498,8 +518,8 @@ export function renderRecallText(o: RecallOutcome): string {
   for (const m of o.memories) {
     const marks = memoryMarks(m);
     lines.push(`${m.rank}. ${displayId(m.cellId)}${marks.length > 0 ? `  [${marks.join("; ")}]` : ""}`);
-    lines.push(m.text === null ? `   (no text: ${TEXT_UNAVAILABLE_REASON[m.textUnavailable ?? "unavailable"]}${m.textUnavailableCause !== undefined ? ` (${m.textUnavailableCause})` : ""})` : `   ${JSON.stringify(m.passage !== undefined ? excerpt(m.passage, PASSAGE_MAX_CHARS) : excerpt(excerptSource(m.text)))}`);
-    if (m.text !== null) for (const other of m.others ?? []) lines.push(`   ${JSON.stringify(excerpt(other, PASSAGE_MAX_CHARS))}`);
+    if (m.text === null) lines.push(`   (no text: ${TEXT_UNAVAILABLE_REASON[m.textUnavailable ?? "unavailable"]}${m.textUnavailableCause !== undefined ? ` (${m.textUnavailableCause})` : ""})`);
+    else lines.push(...excerptsOf(m).map((says) => `   ${JSON.stringify(says)}`));
   }
   if (o.pointed !== undefined) {
     lines.push("They point to:");
